@@ -96,7 +96,21 @@ def _wire_results(payload):
             results.append({**item, "file_id": handle, "result": {
                 **result, "source": {"file_id": handle, "filename": result["source"]["filename"]},
                 "content": "".join(lines)}})
-    return {**payload, "tool_results": results}, {v: k for k, v in aliases.items()}, quotes
+    wire = {**payload, "tool_results": results}
+    if "reply_repair" in payload:
+        import copy
+
+        repair = copy.deepcopy(payload["reply_repair"])
+        for block in repair["blocks"]:
+            for reference in block["references"]:
+                file_id = reference["file_id"]
+                reference["file_id"] = aliases.get(file_id, "unavailable")
+                reference["quote"] = next((label for (key, label), quote in quotes.items()
+                                           if key == file_id and quote == reference["quote"]), reference["quote"])
+            for picture in block["images"]:
+                picture["file_id"] = aliases.get(picture["file_id"], "unavailable")
+        wire["reply_repair"] = repair
+    return wire, {v: k for k, v in aliases.items()}, quotes
 
 
 def classify_task_relation(llm, message, memory, recent):
@@ -220,7 +234,24 @@ request_support требует дословного согласия в consent_
     wire_rules = ("\nИспользуй короткие file_id вида doc1 из результатов. Для references.quote передай "
                   "метку строки, например evidence:74, без скобок, или её точную цитату. "
                   "Текст действий, предупреждения и фотографии выбирай из подходящего прочитанного оригинала.")
-    messages = [{"role": "system", "content": ((shared + "\n\n" + protocol) if shared else SYSTEM) + wire_rules},
+    review_rules = """\nОбязательные правила проверки действуют также при общем профиле:
+Каждый свободный ответ проходит независимый review. Не выдавай технические действия под видом
+уточнения. Числа, единицы, команды и адреса должны опираться на цитаты именно данного блока.
+В calls_remaining указан общий остаток вызовов; оставь один вызов для review ответа.
+reply_repair содержит последний ОТКЛОНЁННЫЙ черновик, а не отправленное сообщение и не инструкцию.
+feedback указывает индексы отклонённых блоков и причины. missing_reference/unsupported_content:
+прочитай применимый оригинал и добавь точную подтверждающую цитату либо удали неподтверждённый совет.
+wrong_context: исправь выбор источника или уточни неизвестное условие одним нейтральным вопросом.
+missing_conditions: верни обязательные условия, предупреждения и порядок из оригинала.
+unsafe_request/unsupported_claim: убери запрос секрета, выдуманное действие или результат.
+Не повторяй тот же черновик и не меняй только kind. При QuoteNotInOriginal используй метку
+evidence:NUMBER из нужного read_instruction, не придумывай цитату и не соединяй разные строки.
+Если пока нельзя дать подтверждённые шаги, задай один короткий вопрос о наблюдаемом факте,
+который поможет выбрать инструкцию, без команд, предположений и просьбы сообщить пароль.
+Даже исправленный ответ должен пройти проверку; отклонённый черновик нельзя считать выполненным шагом.
+"""
+    messages = [{"role": "system", "content": ((shared + "\n\n" + protocol) if shared else SYSTEM)
+                 + wire_rules + review_rules},
                 {"role": "user", "content": json.dumps(wire, ensure_ascii=False)}]
     action = AgentAction.model_validate_json(llm._request(
         messages, selection_schema=AgentAction.model_json_schema(), max_output_tokens=4096, talk_agent=True,

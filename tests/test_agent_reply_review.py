@@ -212,3 +212,98 @@ def test_runtime_without_reviewer_stops_without_retrying_generation():
     turn = run_agent("Здравствуйте", {}, {}, agent, Sources(), settings())
     assert turn.blocks == [(MODEL_UNAVAILABLE, None)]
     assert len(agent.payloads) == 1
+
+
+def test_shared_profile_receives_review_rules_and_block_feedback_over_http(caplog):
+    first = {"action": "reply", "kind": "clarification", "memory": {"goal": "UNVERIFIED"},
+             "blocks": [{"text": "Измените настройки почты."}]}
+    corrected = {"action": "reply", "kind": "clarification",
+                 "blocks": [{"text": "Что сейчас написано в окне почты?"}]}
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        schema = body["response_format"]["json_schema"]["schema"]["title"]
+        if schema == "AgentAction":
+            system = body["messages"][0]["content"]
+            assert "Общий профиль компании" in system
+            assert "Обязательные правила проверки" in system
+            assert "reply_repair" in system and "calls_remaining" in system
+            payload = json.loads(body["messages"][1]["content"])
+            if len(calls) == 1:
+                assert payload["calls_remaining"] == 4
+                content = first
+            else:
+                assert payload["calls_remaining"] == 2
+                repair = payload["reply_repair"]
+                assert repair["feedback"] == [{"index": 0, "reason": "missing_reference"}]
+                assert repair["blocks"][0]["text"] == first["blocks"][0]["text"]
+                assert "memory" not in repair
+                content = corrected
+        else:
+            assert schema == "ReplyReview"
+            content = ({"blocks": [{"index": 0, "verdict": "reject", "reason": "missing_reference"}]}
+                       if len(calls) == 2 else reviewed("nontechnical"))
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]})
+
+    config = settings(openwebui_api_key="test", openwebui_system_prompt="Общий профиль компании",
+                      talk_agent_max_calls=4)
+    model = OpenWebUILLM(config, httpx.MockTransport(handler))
+    with caplog.at_level("INFO", logger="ai-support"):
+        turn = run_agent("Настроить почту на ПК", {}, {}, model, Sources(), config)
+    assert turn.blocks == [(corrected["blocks"][0]["text"], None)]
+    assert turn.flow["agent"]["memory"]["goal"] != "UNVERIFIED"
+    diagnostics = [r.fields for r in caplog.records if r.getMessage() == "talk.agent_review_rejected"]
+    assert diagnostics[0]["feedback"] == [{"index": 0, "reason": "missing_reference"}]
+    assert first["blocks"][0]["text"] not in str(diagnostics)
+
+
+def test_repair_draft_uses_same_file_and_evidence_handles_without_mutating_original():
+    from app.services.llm.support_agent import _wire_results
+
+    file_id, quote = "internal-document-id", "Выберите панель Альфа."
+    draft = {"error_code": "QuoteNotInOriginal", "kind": "instruction", "blocks": [{
+        "text": quote, "references": [{"file_id": file_id, "quote": quote}],
+        "images": [{"file_id": file_id, "number": 1}],
+    }]}
+    payload = {"reply_repair": draft, "tool_results": [{"tool": "read_instruction", "file_id": file_id,
+        "result": {"source": {"file_id": file_id, "filename": "instruction.txt"},
+                   "offset": 0, "content": quote, "complete": True}}]}
+    before = copy.deepcopy(payload)
+    wire, files, quotes = _wire_results(payload)
+    reference = wire["reply_repair"]["blocks"][0]["references"][0]
+    assert reference == {"file_id": "doc1", "quote": "evidence:0"}
+    assert files["doc1"] == file_id and quotes[file_id, "evidence:0"] == quote
+    assert wire["reply_repair"]["blocks"][0]["images"][0]["file_id"] == "doc1"
+    assert payload == before
+
+
+def test_unknown_review_reason_is_not_forwarded_as_repair_feedback():
+    action = {"action": "reply", "kind": "clarification", "blocks": [{"text": "Что произошло?"}]}
+    agent = Agent(action, action)
+    responses = iter([{"blocks": [{"index": 0, "verdict": "reject", "reason": "private-provider-text"}]},
+                      reviewed("nontechnical")])
+    agent.review_agent_reply = lambda _: next(responses)
+    assert run_agent("Помогите", {}, {}, agent, Sources(), settings()).action == "AGENT_REPLY"
+    repair = agent.payloads[-1]["reply_repair"]
+    assert repair["error_code"] == "InvalidReplyReview"
+    assert "feedback" not in repair
+    assert "private-provider-text" not in json.dumps(agent.payloads)
+
+
+def test_repeated_rejections_keep_latest_draft_and_explain_verification_failure(caplog):
+    from app.services.chat.agent_dialogue import REPLY_NOT_VERIFIED
+
+    first = {"action": "reply", "kind": "clarification", "blocks": [{"text": "Первый черновик"}]}
+    second = {"action": "reply", "kind": "clarification", "blocks": [{"text": "Второй черновик"}]}
+    agent = Agent(first, second)
+    agent.review_agent_reply = lambda _: {"blocks": [{"index": 0, "verdict": "reject",
+                                                    "reason": "unsupported_content"}]}
+    with caplog.at_level("INFO", logger="ai-support"):
+        turn = run_agent("Помогите", {}, {}, agent, Sources(), settings(talk_agent_max_calls=4))
+    assert turn.blocks == [(REPLY_NOT_VERIFIED, None)]
+    exhausted = next(r.fields for r in caplog.records if r.getMessage() == "talk.agent_exhausted")
+    assert exhausted["last_reply_error"] == "ReplyReviewRejected"
+    assert exhausted["calls"] == 4
+    assert not turn.agent_documents

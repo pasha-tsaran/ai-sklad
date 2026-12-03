@@ -21,6 +21,8 @@ from app.services.rag.talk import KnowledgeUnavailable
 PAGE_CHARS = 12000
 MODEL_UNAVAILABLE = ("Сейчас не удалось подготовить ответ. Ваш вопрос сохранён. "
                      "Если ждать неудобно, напишите «позвать специалиста».")
+REPLY_NOT_VERIFIED = ("Не удалось подтвердить ответ по инструкциям, поэтому не буду предлагать непроверенные действия. "
+                      "Если нужна помощь специалиста, напишите «позвать специалиста».")
 OUTLOOK_LARGE_MAIL_FILE = "e70650e7-d3bb-4708-8bfe-9f2e748d7922"
 OUTLOOK_LARGE_MAIL_SHA256 = "bf09266ba3fa350cc635d70650bfbfaf8b83ded4e78276d4e2dd5ab6585b82ed"
 WINDOWS_SCREEN_FILE = "410c6e3f-f500-425f-9a43-fa204ae8338e"
@@ -438,6 +440,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
     verified_search = first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
     model_calls = 0
+    last_reply_error = None
 
     def review_reply(review_payload):
         nonlocal model_calls
@@ -463,6 +466,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             failure = "ContextBudget"
             break
         try:
+            payload["calls_remaining"] = settings.talk_agent_max_calls - model_calls
             model_calls += 1
             action = AgentAction.model_validate(llm.agent_action(payload))
         except (ValidationError, ValueError):
@@ -556,6 +560,19 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
             event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure)
+            if action.action == "reply":
+                from app.services.llm.reply_review import ReplyReviewRejected
+
+                last_reply_error = failure
+                # Keep only the latest draft, never its proposed memory or provider exception text.
+                # It is model input for repair, not conversation history and not delivery content.
+                payload["reply_repair"] = {
+                    "error_code": failure, "kind": action.kind,
+                    "blocks": [block.model_dump() for block in action.blocks],
+                }
+                if isinstance(error, ReplyReviewRejected):
+                    payload["reply_repair"]["feedback"] = error.feedback
+                    event("talk.agent_review_rejected", feedback=error.feedback)
             if code in {"ReplyReviewerUnavailable", "CallLimit", "ReplyReviewContextBudget"}:
                 break
             if code == "InstructionChangedBeforeReply":
@@ -565,8 +582,13 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                                            if item.get("tool") != "read_instruction" or "result" not in item]
             payload["tool_results"].append({"tool": action.action, "error": failure})
     event("talk.agent_exhausted", calls=model_calls, error_code=failure, knowledge_failed=knowledge_failed,
-          model_failed=model_failed)
-    return Turn("REPLY", [(UNAVAILABLE if knowledge_failed and not model_failed else MODEL_UNAVAILABLE, None)],
+          model_failed=model_failed, last_reply_error=last_reply_error)
+    response = UNAVAILABLE if knowledge_failed and not model_failed else MODEL_UNAVAILABLE
+    if failure == "CallLimit" and last_reply_error in {
+        "ReplyReviewRejected", "QuoteNotInOriginal", "UnprovenReplyLiteral", "ReviewedTechnicalBlockNeedsReferences",
+    }:
+        response = REPLY_NOT_VERIFIED
+    return Turn("REPLY", [(response, None)],
                 flow=copy.deepcopy(flow))
 
 
