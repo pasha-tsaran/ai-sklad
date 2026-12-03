@@ -64,6 +64,12 @@ def _wire_results(payload):
                 "UnreadReference": "Use the doc ID on the complete read_instruction result for references and images.",
                 "AlreadyReadUseCompleteOriginal": "The whole document is already present. Use its evidence labels now.",
                 "ReadFullInstructionBeforeReply": "Read the chosen document through its next_offset until complete=true.",
+                "ReplyReviewRejected": "The independent reviewer rejected the content. Use supported original steps "
+                                       "with their conditions, or ask one nontechnical question. Do not relabel the advice.",
+                "UnprovenReplyLiteral": "Copy values, units, URLs and commands exactly from the cited evidence. "
+                                       "Add the actual supporting quote; do not use an unrelated quote.",
+                "ReviewedTechnicalBlockNeedsReferences": "Technical content needs references regardless of kind. "
+                                                        "Read the source, cite it, or ask a nontechnical question.",
             }.get(item.get("error"))
             results.append({**item, "retry": guidance} if guidance else item)
         elif item["tool"] == "search_knowledge":
@@ -165,6 +171,10 @@ kind=resolved допустим только после явного сообще
 оформление заявки без просьбы сотрудника. Ошибка инструмента не означает отсутствие знаний.
 conversation — только общение без технических советов; clarification — вопрос без
 технических шагов; no_knowledge — отсутствие решения. Не обходи references через эти виды.
+Каждый свободный ответ отдельно проверяется перед доставкой. Числа, единицы, команды
+и адреса должны быть подтверждены цитатами именно этого блока. Оставь один вызов из
+бюджета для проверки ответа. Если проверка отклоняет ответ, исправь содержание,
+а не его kind. Не утверждай, что проверка или доставка уже состоялась.
 """
 
 

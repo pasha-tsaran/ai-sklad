@@ -168,6 +168,11 @@ class OpenWebUILLM:
 
         return agent_action(self, payload)
 
+    def review_agent_reply(self, payload):
+        from app.services.llm.reply_review import review_agent_reply
+
+        return review_agent_reply(self, payload)
+
     def classify_task_relation(self, message, memory, recent):
         from app.services.llm.support_agent import classify_task_relation
 

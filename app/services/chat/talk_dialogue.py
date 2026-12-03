@@ -2805,7 +2805,8 @@ def process_one(factory, settings, llm, knowledge=None, *, account_id=None):
                                                "extract_escalation": "model_api", "interpret_instruction_offer": "model_api",
                                                "adopt_instruction_offer": "model_api",
                                                "interpret_understanding_reply": "model_api",
-                                               "agent_action": "model_api", "classify_task_relation": "model_route"})
+                                               "agent_action": "model_api", "review_agent_reply": "model_review",
+                                               "classify_task_relation": "model_route"})
         def select_source(payload):
             with _measure(metadata, "model_api"):
                 call = getattr(llm, "_call", None)

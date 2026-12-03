@@ -41,6 +41,12 @@ class Agent:
         self.payloads.append(copy.deepcopy(payload))
         return next(self.actions)
 
+    def review_agent_reply(self, payload):
+        # Protocol tests use a scripted reviewer, not an evaluation of model quality.
+        # Adversarial, malformed and missing review cases live in test_agent_reply_review.
+        return {"blocks": [{"index": i, "verdict": "grounded" if block["references"] else "nontechnical"}
+                           for i, block in enumerate(payload["proposed"]["blocks"])]}
+
 
 class Sources(Knowledge):
     def search_candidates(self, query):
@@ -59,7 +65,7 @@ def read(doc, offset=0):
 
 def answer(doc, number=1, *, text=None):
     return {"action": "reply", "kind": "instruction", "blocks": [{
-        "text": text or f"Выполните шаг {number}. Напишите, когда будете готовы.",
+        "text": text or "Выберите нужную панель. Напишите, когда будете готовы.",
         "references": [{"file_id": doc.document["source"]["file_id"], "quote": doc.illustrations[number].caption}],
         "images": [{"file_id": doc.document["source"]["file_id"], "number": number}],
     }], "memory": {"goal": "Настроить печать", "current_step": str(number), "next_step": str(number + 1),
@@ -68,6 +74,16 @@ def answer(doc, number=1, *, text=None):
 
 def settings(**kwargs):
     return Settings(_env_file=None, **kwargs)
+
+
+def test_review_time_is_included_in_turn_diagnostics(talk, caplog):
+    doc = approved()
+    talk.incoming("Помогите настроить печать")
+    with caplog.at_level("INFO", logger="ai-support"):
+        assert talk.process(Sources([doc]), Agent(search(), read(doc), answer(doc)))
+    completed = [r.fields for r in caplog.records if r.getMessage() == "talk.turn_completed"]
+    assert completed[-1]["stage_calls"]["model_review"] == 1
+    assert completed[-1]["timings_ms"]["model_review"] >= 0
 
 
 def test_search_read_reply_then_continue_without_search_or_confirmation():
@@ -687,7 +703,14 @@ def test_wire_references_resolve_to_their_own_document_and_original_photo():
     text = doc.document["content"].splitlines()[0]
 
     def handler(request):
-        data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        body = json.loads(request.content)
+        data = json.loads(body["messages"][1]["content"])
+        if body["response_format"]["json_schema"]["schema"]["title"] == "ReplyReview":
+            assert data["proposed"]["blocks"][0]["references"] == [
+                {"file_id": doc.document["source"]["file_id"], "quote": text}]
+            assert data["documents"][0]["content"] == doc.document["content"]
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(
+                {"blocks": [{"index": 0, "verdict": "grounded"}]})}}]})
         search_result, page = data["tool_results"]
         assert search_result["result"]["candidates"][0]["file_id"] == page["file_id"] == "doc1"
         assert "[evidence:0] " + text in page["result"]["content"]

@@ -119,7 +119,7 @@ def _approved_print_reply(message, scheme, conditional, search_result, knowledge
             {"text": steps[3], "references": [{"file_id": file_id, "quote": steps[3]}]},
         ],
     })
-    turn = _reply(action, message, {}, {}, {file_id: doc}, knowledge)
+    turn = _reply(action, message, {}, {}, {file_id: doc}, knowledge, trusted_template=True)
     turn.flow["agent"]["start_sequence"] = start_sequence
     return turn
 
@@ -149,7 +149,7 @@ def _approved_outlook_reply(message, knowledge, start_sequence):
             "images": [{"file_id": source["file_id"], "number": number}],
         } for text, number in groups],
     })
-    turn = _reply(action, message, {}, {}, {source["file_id"]: doc}, knowledge)
+    turn = _reply(action, message, {}, {}, {source["file_id"]: doc}, knowledge, trusted_template=True)
     turn.flow["agent"]["start_sequence"] = start_sequence
     return turn
 
@@ -176,7 +176,7 @@ def _approved_windows_screen_reply(message, memory, flow, knowledge):
     ]
     action = AgentAction.model_validate({"action": "reply", "kind": "instruction", "blocks": blocks,
                                          "memory": {"goal": "Проверить, почему гаснет экран Windows"}})
-    turn = _reply(action, message, flow, memory, {source["file_id"]: doc}, knowledge)
+    turn = _reply(action, message, flow, memory, {source["file_id"]: doc}, knowledge, trusted_template=True)
     if "start_sequence" in flow.get("agent", {}):
         turn.flow["agent"]["start_sequence"] = flow["agent"]["start_sequence"]
     turn.agent_question = memory["goal"]
@@ -239,7 +239,7 @@ def _approved_scanner_light(message, goal, named, knowledge, candidates, boundar
                             {"file_id": _LIGHT_SHEET_ID, "quote": "после определения нужного режима с ИТ"}],
              "images": [{"file_id": _LIGHT_SHEET_ID, "number": 1}]}
     action = AgentAction(action="reply", kind="instruction", memory=TaskMemory(goal=goal[:1000]), blocks=[block])
-    turn = _reply(action, message, {}, {}, {_LIGHT_SHEET_ID: doc}, knowledge)
+    turn = _reply(action, message, {}, {}, {_LIGHT_SHEET_ID: doc}, knowledge, trusted_template=True)
     turn.flow["agent"]["start_sequence"] = boundary
     turn.agent_question = goal
     return turn
@@ -437,11 +437,33 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
     knowledge_failed = bool(initial_result and (first is None or first.get("search_degraded")))
     verified_search = first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
+    model_calls = 0
+
+    def review_reply(review_payload):
+        nonlocal model_calls
+        reviewer = getattr(llm, "review_agent_reply", None)
+        if not callable(reviewer):
+            raise ValueError("ReplyReviewerUnavailable")
+        if model_calls >= settings.talk_agent_max_calls:
+            raise ValueError("CallLimit")
+        model_calls += 1
+        event("talk.agent_review", call=model_calls)
+        try:
+            return reviewer(review_payload)
+        except ValueError:
+            # Provider/JSON errors can include private input. Do not pass their body
+            # to the next model request, even if it happens to look like an error code.
+            raise ValueError("InvalidReplyReview") from None
+
     for index in range(settings.talk_agent_max_calls):
+        if model_calls >= settings.talk_agent_max_calls:
+            failure = "CallLimit"
+            break
         if len(json.dumps(payload, ensure_ascii=False)) > limit:
             failure = "ContextBudget"
             break
         try:
+            model_calls += 1
             action = AgentAction.model_validate(llm.agent_action(payload))
         except (ValidationError, ValueError):
             failure = "InvalidActionContract"
@@ -451,7 +473,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             failure = type(error).__name__
             model_failed = True
             break
-        event("talk.agent_action", action=action.action, call=index + 1)
+        event("talk.agent_action", action=action.action, call=model_calls)
         try:
             if action.action == "search_knowledge":
                 if not action.query.strip():
@@ -516,29 +538,40 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                             words = normalized_query(approved.candidate.title + " " + approved.document["content"]).split()
                             if label_reply["code"].replace("-", "") not in {w.replace("-", "") for w in words}:
                                 raise ValueError("SourceConflictsWithCurrentRequest")
-                turn = _reply(action, message, flow, memory, complete, knowledge)
+                turn = _reply(action, message, flow, memory, complete, knowledge,
+                              reviewer=review_reply, review_context={
+                                  "message": message, "context": agent_context, "memory": memory,
+                              }, review_context_limit=limit)
                 if action.new_task or type(boundary) is int:
                     turn.flow["agent"]["start_sequence"] = max(next_sequence, boundary or 0) if action.new_task else boundary
                 return turn
+        except (httpx.HTTPError, KeyError, IndexError, TypeError) as error:
+            failure = type(error).__name__
+            model_failed = True
+            break
         except (ValueError, KnowledgeUnavailable) as error:
             # Never return provider bodies, document text or credentials as an exception payload.
-            code = error.code if isinstance(error, KnowledgeUnavailable) else str(error)
+            code = (error.code if isinstance(error, KnowledgeUnavailable) else
+                    "InvalidReplyReview" if isinstance(error, ValidationError) else str(error))
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
-            event("talk.agent_action_rejected", action=action.action, call=index + 1, error_code=failure)
+            event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure)
+            if code in {"ReplyReviewerUnavailable", "CallLimit", "ReplyReviewContextBudget"}:
+                break
             if code == "InstructionChangedBeforeReply":
                 loaded.clear()
                 ranges.clear()
                 payload["tool_results"] = [item for item in payload["tool_results"]
                                            if item.get("tool") != "read_instruction" or "result" not in item]
-            payload["tool_results"].append({"tool": action.action, "error": code[:100]})
-    event("talk.agent_exhausted", calls=index + 1, error_code=failure, knowledge_failed=knowledge_failed,
+            payload["tool_results"].append({"tool": action.action, "error": failure})
+    event("talk.agent_exhausted", calls=model_calls, error_code=failure, knowledge_failed=knowledge_failed,
           model_failed=model_failed)
     return Turn("REPLY", [(UNAVAILABLE if knowledge_failed and not model_failed else MODEL_UNAVAILABLE, None)],
                 flow=copy.deepcopy(flow))
 
 
-def _reply(action, message, flow, memory, complete, knowledge):
+def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None, review_context=None,
+           review_context_limit=100000, trusted_template=False):
     from app.services.chat.talk_dialogue import Turn
 
     if not action.blocks or not any(block.text.strip() or block.images for block in action.blocks):
@@ -549,6 +582,17 @@ def _reply(action, message, flow, memory, complete, knowledge):
         raise ValueError("ResolutionRequiresExplicitUserFeedback")
     if action.kind == "instruction" and not complete:
         raise ValueError("ReadFullInstructionBeforeReply")
+    if trusted_template:
+        # This is an internal path, never an AgentAction field. Even internal callers
+        # must use the exact revisions reviewed with the four fixed renderers.
+        pinned = {(file_id, digest) for file_id, digest, _ in _PRINT_SCHEMES.values()}
+        pinned.update({(OUTLOOK_LARGE_MAIL_FILE, OUTLOOK_LARGE_MAIL_SHA256),
+                       (WINDOWS_SCREEN_FILE, WINDOWS_SCREEN_SHA256), (_LIGHT_SHEET_ID, _LIGHT_SHEET_HASH)})
+        if action.kind != "instruction" or any(
+            (doc.document["source"]["file_id"], doc.document["source"]["sha256"]) not in pinned
+            for doc in complete.values()
+        ):
+            raise ValueError("UnreviewedTemplateRevision")
     blocks, sources, used = [], [], {}
     image_count = 0
     for block in action.blocks:
@@ -579,6 +623,10 @@ def _reply(action, message, flow, memory, complete, knowledge):
             used[picture.file_id] = approved
             blocks.append(("", approved.illustrations[picture.number]))
             sources.append(approved.document["source"])
+    if not trusted_template:
+        from app.services.llm.reply_review import check_reply
+
+        check_reply(action, used, review_context or {"message": message}, reviewer, review_context_limit)
     for approved in used.values():
         if not knowledge.is_current(approved.document["source"]):
             raise KnowledgeUnavailable("InstructionChangedBeforeReply")
