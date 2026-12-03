@@ -12,3 +12,11 @@ pytest-cache-files-*/
 *.egg-info/
 build/
 dist/
+# Local evaluation exports and unpacked historical distribution (not source).
+output/
+ai_support-0.3.0/
+# Internal deployment notes remain on the owner's PC.
+/docs/openwebui-eee-integration-plan.md
+/docs/openwebui-eee-router.md
+/docs/openwebui-eee-tool-mode.md
+/docs/openwebui-guarded-agent.md
