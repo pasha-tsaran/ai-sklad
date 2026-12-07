@@ -257,11 +257,11 @@ def _approved_scanner_light(message, goal, named, knowledge, candidates, boundar
     return turn
 
 
-def _read_page(file_id, offset, approved, feedback):
+def _read_page(file_id, offset, approved, feedback, *, whole=False):
     content = approved.document["content"]
     if offset >= len(content):
         raise ValueError("ReadAtNextOffset")
-    end = min(len(content), offset + PAGE_CHARS)
+    end = len(content) if whole else min(len(content), offset + PAGE_CHARS)
     source = approved.document["source"]
     result = {"source": source, "content": content[offset:end], "offset": offset, "next_offset": end,
               "complete": end == len(content), "images": [
@@ -379,6 +379,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     recent = context.get("short_term", {}).get("messages", [])
     next_sequence = sequence
     local = settings.talk_prompt_mode == "local"
+    guided = local and settings.talk_guided
     try:
         direct_reply = None if local else _approved_outlook_reply(message, knowledge, next_sequence)
         if not local and direct_reply is None and not force_new:
@@ -589,6 +590,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     verified_search = first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
     model_calls = 0
+    call_limit = min(settings.talk_agent_max_calls, 8) if guided else settings.talk_agent_max_calls
+    invalid_actions = 0
     last_reply_error = None
 
     def review_reply(review_payload):
@@ -596,7 +599,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         reviewer = getattr(llm, "review_agent_reply", None)
         if not callable(reviewer):
             raise ValueError("ReplyReviewerUnavailable")
-        if model_calls >= settings.talk_agent_max_calls:
+        if model_calls >= call_limit:
             raise ValueError("CallLimit")
         model_calls += 1
         event("talk.agent_review", call=model_calls)
@@ -610,12 +613,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             raise ValueError("InvalidReplyReview") from None
 
     rejected_replies = 0
-    for index in range(settings.talk_agent_max_calls):
-        if model_calls >= settings.talk_agent_max_calls:
+    for index in range(call_limit):
+        if model_calls >= call_limit:
             failure = "CallLimit"
             break
         try:
-            payload["calls_remaining"] = settings.talk_agent_max_calls - model_calls
+            payload["calls_remaining"] = call_limit - model_calls
             model_calls += 1
             while True:
                 try:
@@ -659,6 +662,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         except (ValidationError, ValueError):
             failure = "InvalidActionContract"
             event("talk.agent_action_rejected", action="decode", call=model_calls, error_code=failure)
+            invalid_actions += 1
+            if guided and invalid_actions >= 2:
+                break
             payload["tool_results"].append({"error": "InvalidActionContract", "retry": "Return valid AgentAction JSON"})
             continue
         except (httpx.HTTPError, KeyError, IndexError, TypeError) as error:
@@ -701,7 +707,15 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     raise ValueError("AlreadyReadUseCompleteOriginal")
                 if action.offset != expected:
                     raise ValueError("ReadAtNextOffset")
-                record = _read_page(action.file_id, action.offset, approved, feedback)
+                if guided:
+                    source = approved.document["source"]
+                    if source["file_id"] != action.file_id:
+                        raise KnowledgeUnavailable("InstructionChangedBeforeReply")
+                    identity = source_key(source)
+                    if not searches and (not identity or not any(
+                            source_key(item) == identity for item in saved.get("sources", []))):
+                        raise KnowledgeUnavailable("InstructionChangedBeforeReply")
+                record = _read_page(action.file_id, action.offset, approved, feedback, whole=guided)
                 if len(json.dumps(payload, ensure_ascii=False)) + len(json.dumps(record, ensure_ascii=False)) > limit:
                     raise ValueError("DocumentExceedsContextBudget")
                 ranges[action.file_id] = record["result"]["next_offset"]
@@ -903,4 +917,5 @@ def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None,
     turn = Turn("AGENT_RESOLVED" if action.kind == "resolved" else "AGENT_REPLY", blocks,
                 flow=next_flow, block_sources=sources)
     turn.agent_documents = list(used.values())
+    turn.agent_kind = action.kind
     return turn

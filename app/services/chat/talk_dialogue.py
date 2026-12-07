@@ -140,6 +140,7 @@ class Turn:
     agent_previous_feedback: tuple[dict, str] | None = None
     agent_question: str | None = None
     cancelled_letter_question: str | None = None
+    agent_kind: str | None = None
 
 
 class _TimedProxy:

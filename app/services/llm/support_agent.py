@@ -259,6 +259,9 @@ def agent_action(llm, payload):
     local = getattr(llm.settings, "talk_prompt_mode", "profile") == "local"
     if local:
         shared = ""
+        if getattr(llm.settings, "talk_guided", False):
+            from app.services.llm.guided import guided_action
+            return guided_action(llm, payload)
         if payload.get("intake") or payload.get("clarify_only"):
             return _intake(llm, payload)
     protocol = """Канал: Nextcloud Talk. Верни только JSON по переданной схеме AgentAction.

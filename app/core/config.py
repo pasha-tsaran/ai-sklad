@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     talk_confirm_understanding: bool = False
     talk_dialogue_mode: Literal["agent", "legacy"] = "agent"
     talk_prompt_mode: Literal["profile", "local"] = "profile"
+    talk_guided: bool = False
     talk_agent_max_calls: int = Field(default=12, ge=2, le=24)
     talk_agent_context_chars: int = Field(default=100000, ge=16000, le=240000)
     talk_turn_budget_seconds: float = Field(default=150, ge=15, le=600)
