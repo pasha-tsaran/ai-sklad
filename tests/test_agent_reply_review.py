@@ -64,6 +64,18 @@ def test_complete_review_required_for_every_block():
         reply(action, reviewer=lambda _: reviewed("nontechnical"))
 
 
+def test_private_literal_hint_targets_the_bad_block_without_logging_its_value(caplog):
+    doc = approved()
+    broken = answer(doc)
+    broken["blocks"].append(answer(doc, text="Версия 987654.")["blocks"][0])
+    agent = Agent(search(), read(doc), broken, answer(doc))
+    with caplog.at_level("INFO", logger="ai-support"):
+        turn = run_agent("Как настроить?", {}, {}, agent, Sources([doc]), settings())
+    assert turn.agent_documents
+    assert agent.payloads[-1]["reply_repair"]["unsupported_literal"] == {"index": 1, "value": "987654"}
+    assert "987654" not in str([getattr(r, "fields", {}) for r in caplog.records])
+
+
 def test_review_gets_full_original_and_current_message():
     doc = approved()
     seen = []

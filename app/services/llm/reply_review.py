@@ -106,6 +106,15 @@ def protected_literals(text):
     return values
 
 
+class UnprovenLiteral(ValueError):
+    """Private repair details for the draft author. Never put draft text in logs."""
+
+    def __init__(self, index, value):
+        super().__init__("UnprovenReplyLiteral")
+        self.index = index
+        self.value = value[:120]
+
+
 def validate_review(action, raw):
     review = ReplyReview.model_validate(raw)
     if [row.index for row in review.blocks] != list(range(len(action.blocks))):
@@ -125,9 +134,9 @@ def validate_review(action, raw):
             for value in protected_literals(block.text):
                 if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)*", value):
                     if value not in evidence_numbers:
-                        raise ValueError("UnprovenReplyLiteral")
+                        raise UnprovenLiteral(row.index, value)
                 elif value not in evidence and value not in evidence_numbers:
-                    raise ValueError("UnprovenReplyLiteral")
+                    raise UnprovenLiteral(row.index, value)
 
 
 def _check_applicability(action, context, raw):

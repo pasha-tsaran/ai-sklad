@@ -548,7 +548,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     payload = {"message": message, "context": agent_context, "memory": memory,
                "active_sources": saved.get("sources", []), "previous_progress": legacy,
                "tool_results": [initial_result] if initial_result else []}
+    if local and not payload["active_sources"] and not legacy and not continuing_steps:
+        payload["intake"] = True
+    if needs_question:
+        payload["clarify_only"] = True
     loaded, ranges = {}, {}
+    evicted = set()
     allowed = {source["file_id"] for source in saved.get("sources", []) if isinstance(source, dict)
                and isinstance(source.get("file_id"), str)}
     if isinstance(flow.get("source"), dict):
@@ -623,6 +628,22 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     # data permanently from this turn, without consuming another model call.
                     if _compact_search(payload):
                         event("talk.context_reduced", reason="search_metadata")
+                    elif local and len(loaded) > 1 and not evicted:
+                        # Drop an entire older original and its permission to cite it.
+                        oldest = next(iter(loaded))
+                        evicted.add(oldest)
+                        payload["tool_results"] = [row for row in payload["tool_results"]
+                                                   if row.get("file_id") != oldest]
+                        del loaded[oldest]
+                        ranges.pop(oldest, None)
+                        event("talk.context_reduced", reason="older_document")
+                    elif local and payload["tool_results"] and not payload.get("clarify_only"):
+                        payload["tool_results"] = []
+                        payload.pop("reply_repair", None)
+                        payload["clarify_only"] = needs_question = True
+                        loaded.clear()
+                        ranges.clear()
+                        event("talk.context_reduced", reason="diagnosis_without_documents")
                     elif model_calls == 1 and loaded:
                         payload["tool_results"] = [r for r in payload["tool_results"]
                                                    if r["tool"] != "read_instruction"]
@@ -637,6 +658,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             break
         except (ValidationError, ValueError):
             failure = "InvalidActionContract"
+            event("talk.agent_action_rejected", action="decode", call=model_calls, error_code=failure)
             payload["tool_results"].append({"error": "InvalidActionContract", "retry": "Return valid AgentAction JSON"})
             continue
         except (httpx.HTTPError, KeyError, IndexError, TypeError) as error:
@@ -647,9 +669,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         try:
             if needs_question:
                 expected_kind = "clarification" if len(asked) < MAX_CLARIFICATIONS else "conversation"
-                if action.action != "reply" or action.kind != expected_kind:
+                if action.action != "reply" or (action.kind != expected_kind and action.kind != "conversation"):
                     raise ValueError("ClarifyBeforeInstruction" if expected_kind == "clarification" else "ClarificationLimit")
             if action.action == "search_knowledge":
+                payload.pop("intake", None)
                 if not action.query.strip():
                     raise ValueError("EmptySearchQuery")
                 key = normalized_query(action.query)
@@ -666,6 +689,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 allowed.update(result.get("other_titles", {}))
                 payload["tool_results"].append({"tool": action.action, "query": action.query, "result": result})
             elif action.action == "read_instruction":
+                if action.file_id in evicted:
+                    raise ValueError("ClarifyBeforeInstruction")
                 if action.file_id not in allowed:
                     raise ValueError("SearchBeforeReadingUnknownSource")
                 if action.file_id not in loaded:
@@ -743,8 +768,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "InvalidReplyReview" if isinstance(error, ValidationError) else str(error))
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
-            if local and failure in {"ClarifyBeforeInstruction", "RephraseClarification", "ClarificationLimit"}:
+            if local and failure in {"ClarifyBeforeInstruction", "RephraseClarification", "ClarificationLimit",
+                                     "ReplyReviewContextBudget", "DocumentExceedsContextBudget"}:
                 needs_question = True
+                payload["clarify_only"] = True
                 # Only a question or a handoff offer can follow. Remove the rejected
                 # procedure and media so the repair does not overflow the window.
                 payload["tool_results"] = []
@@ -752,7 +779,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 ranges.clear()
             event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure)
             if action.action == "reply":
-                from app.services.llm.reply_review import ReplyReviewRejected
+                from app.services.llm.reply_review import ReplyReviewRejected, UnprovenLiteral
 
                 last_reply_error = failure
                 # Keep only the latest draft, never its proposed memory or provider exception text.
@@ -764,7 +791,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if isinstance(error, ReplyReviewRejected):
                     payload["reply_repair"]["feedback"] = error.feedback
                     event("talk.agent_review_rejected", feedback=error.feedback)
-            if code in {"ReplyReviewerUnavailable", "CallLimit", "ReplyReviewContextBudget"}:
+                if isinstance(error, UnprovenLiteral):
+                    payload["reply_repair"]["unsupported_literal"] = {"index": error.index, "value": error.value}
+            if code in {"ReplyReviewerUnavailable", "CallLimit"} or (not local and code == "ReplyReviewContextBudget"):
                 break
             if action.action == "reply":
                 rejected_replies += 1

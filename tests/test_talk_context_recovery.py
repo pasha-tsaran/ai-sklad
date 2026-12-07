@@ -53,13 +53,13 @@ def test_local_talk_fits_large_profile_and_lets_model_clarify_search_read_and_re
         else:
             actions.append(wire)
             if len(actions) <= 2:
+                assert body["response_format"]["json_schema"]["schema"]["title"] == "Intake"
                 question = questions[len(actions) - 1]
-                result = {"action": "reply", "kind": "clarification", "blocks": [{"text": question}],
-                          "memory": {"goal": goal, "expected_reply": question}}
-            elif not wire["tool_results"]:
+                result = {"decision": "clarification", "text": question}
+            elif not wire.get("tool_results"):
                 assert wire["memory"]["goal"] == goal
                 assert wire["message"] == "У меня Outlook"
-                result = {"action": "search_knowledge", "query": "Настройка почты Outlook"}
+                result = {"decision": "search_knowledge", "text": "Настройка почты Outlook"}
             elif len(wire["tool_results"]) == 1:
                 result = {"action": "read_instruction", "file_id": "doc1"}
             else:
@@ -75,6 +75,93 @@ def test_local_talk_fits_large_profile_and_lets_model_clarify_search_read_and_re
     assert len(actions) == 5 and len(reviews) == 3
     assert knowledge.searches == ["Настройка почты Outlook"]
     assert reviews[-1]["documents"][0]["content"] == step
+
+
+def test_large_document_recovers_with_a_reviewed_question_without_reusing_evidence():
+    doc = approved()
+    doc.document["content"] = "Большая страница " * 1700
+    config = settings(openwebui_num_ctx=16384, openwebui_api_key="test", talk_prompt_mode="local")
+    schemas = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        wire = json.loads(body["messages"][-1]["content"])
+        schema = body["response_format"]["json_schema"]["schema"]["title"]
+        schemas.append(schema)
+        if len(schemas) == 1:
+            result = {"decision": "search_knowledge", "text": "вход в программу"}
+        elif schema == "AgentAction":
+            offset = wire["tool_results"][-1]["result"].get("next_offset", 0)
+            result = {"action": "read_instruction", "file_id": "doc1", "offset": offset}
+        elif schema == "Intake":
+            assert "Большая страница" not in str(wire)
+            assert wire["clarify_only"]
+            assert body["response_format"]["json_schema"]["schema"]["properties"]["decision"]["enum"] == [
+                "clarification", "conversation"]
+            result = {"decision": "clarification", "text": "Какая программа не открывается?"}
+        else:
+            assert schema == "ReplyReview" and not wire["documents"]
+            result = {"blocks": [{"index": 0, "verdict": "nontechnical"}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    turn = run_agent("Не могу зайти в программу", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)),
+                     Sources([doc]), config)
+    assert schemas == ["Intake", "AgentAction", "AgentAction", "Intake", "ReplyReview"]
+    assert turn.blocks == [("Какая программа не открывается?", None)] and not turn.agent_documents
+
+
+def test_rejected_procedure_switches_to_question_only_grammar():
+    doc = approved()
+    config = settings(openwebui_num_ctx=16384, openwebui_api_key="test", talk_prompt_mode="local")
+    calls = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        schema = body["response_format"]["json_schema"]["schema"]
+        wire = json.loads(body["messages"][-1]["content"])
+        calls.append(schema["title"])
+        if len(calls) == 1:
+            result = {"decision": "search_knowledge", "text": "настройка почты"}
+        elif len(calls) == 2:
+            result = {"action": "read_instruction", "file_id": "doc1"}
+        elif len(calls) == 3:
+            result = answer(doc)
+            result["blocks"][0]["references"][0]["file_id"] = "doc1"
+            result["blocks"][0]["images"][0]["file_id"] = "doc1"
+        elif len(calls) == 4:
+            result = {"blocks": [{"index": 0, "verdict": "grounded"}],
+                      "applicability": "unclear", "user_quotes": []}
+        elif len(calls) == 5:
+            assert wire["clarify_only"] and "tool_results" not in wire
+            assert "search_knowledge" not in schema["properties"]["decision"]["enum"]
+            result = {"decision": "clarification", "text": "Где хотите открывать письма?"}
+        else:
+            assert not wire["documents"]
+            result = {"blocks": [{"index": 0, "verdict": "nontechnical"}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    turn = run_agent("Настроить почту", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)),
+                     Sources([doc]), config)
+    assert calls == ["Intake", "AgentAction", "AgentAction", "InstructionReview", "Intake", "ReplyReview"]
+    assert turn.blocks == [("Где хотите открывать письма?", None)]
+
+
+def test_second_document_evicts_first_without_authorizing_invisible_steps():
+    from app.services.llm.context_budget import ContextBudgetExceeded
+
+    older, newer = approved(file_id="older"), approved(file_id="newer")
+
+    class Multi(Agent):
+        def agent_action(self, payload):
+            if sum(row.get("tool") == "read_instruction" for row in payload["tool_results"]) > 1:
+                raise ContextBudgetExceeded("ContextBudget")
+            return super().agent_action(payload)
+
+    agent = Multi({"action": "search_knowledge", "query": "связь"}, read(older), read(newer), answer(older),
+                  {"action": "reply", "kind": "clarification", "blocks": [{"text": "Где пропала связь?"}]})
+    turn = run_agent("Нет связи", {}, {}, agent, Sources([older, newer]), settings(talk_prompt_mode="local"))
+    assert agent.payloads[-1]["reply_repair"]["error_code"] == "UnreadReference"
+    assert not turn.agent_documents
 
 
 def test_local_mode_requires_search_before_reporting_missing_instructions():
