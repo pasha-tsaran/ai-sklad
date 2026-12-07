@@ -1,0 +1,166 @@
+"""Local behaviour across subjects, using real HTTP contract boundaries and no external services."""
+import json
+from io import StringIO
+
+import httpx
+import pytest
+
+from app.services.chat.agent_dialogue import _attach_exact_evidence, run_agent
+from app.services.llm.openwebui import OpenWebUILLM
+from app.services.llm.support_agent import AgentAction
+from scripts import check_talk_quality as runner
+from tests.test_agent_dialogue import Sources, approved, settings
+from tests.test_talk_knowledge import provider
+
+
+def exercise(message, responses, flow=None, history=None, knowledge=None):
+    config = settings(talk_prompt_mode="local", openwebui_num_ctx=16384, openwebui_api_key="test")
+    requests = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        schema = body["response_format"]["json_schema"]["schema"]
+        data = json.loads(body["messages"][-1]["content"])
+        requests.append((schema, data))
+        result = responses[len(requests) - 1]
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    turn = run_agent(message, flow or {}, {"short_term": {"messages": history or []}},
+                     OpenWebUILLM(config, httpx.MockTransport(handle)), knowledge or Sources(), config)
+    return turn, requests
+
+
+def ask(text):
+    return {"decision": "clarification", "text": text}
+
+
+OK = {"verdict": "neutral_question"}
+
+
+@pytest.mark.parametrize("goal,unknown", [
+    ("Настроить рабочую почту", "Я не разбираюсь в компьютерах"),
+    ("Подключить терминал", "Не знаю, что это значит"),
+    ("Открыть таблицу", "Объясните попроще, пожалуйста"),
+])
+def test_novice_receives_an_observable_question_and_keeps_goal(goal, unknown):
+    first, _ = exercise(goal, [ask("Как называется программа?"), OK])
+    second, calls = exercise(unknown, [{"relation": "current"}, ask("Что написано сверху в окне?"), OK],
+                             first.flow)
+    assert calls[1][0]["properties"]["decision"]["enum"] == ["clarification"]
+    assert calls[1][1]["context"]["plain_language"]
+    assert calls[2][1]["previous_question"] == "Как называется программа?"
+    assert second.flow["agent"]["memory"]["goal"] == goal
+    assert second.flow["agent"]["plain_language"]
+    assert second.agent_kind == "clarification"
+
+
+@pytest.mark.parametrize("verdict", ["same_question", "too_complex", "premature_handoff", "foreign_assumption"])
+def test_review_forces_a_different_question(verdict):
+    first = {"decision": "conversation", "text": "Передать специалисту?"} if verdict == "premature_handoff" else ask("Какая версия?")
+    turn, calls = exercise("Приложение зависает", [first, {"verdict": verdict}, ask("Что видно на экране?"), OK])
+    assert turn.blocks == [("Что видно на экране?", None)]
+    assert calls[2][1]["review_feedback"][0]["reason"] == verdict
+    assert calls[2][0]["properties"]["decision"]["enum"] == ["clarification"]
+
+
+def test_known_condition_routes_to_search_and_validates_exact_step():
+    doc = approved()
+    step = "1. Выберите панель Альфа."
+    source = Sources([doc])
+    turn, calls = exercise("Выбрать панель Альфа", [
+        ask("Вы хотите выбрать панель Альфа?"), {"verdict": "already_answered"},
+        {"action": "read_instruction", "file_id": "doc1"},
+        {"action": "reply", "kind": "instruction", "blocks": [{"text": step}]},
+        {"applicability": "confirmed", "user_quotes": ["Выбрать панель Альфа"],
+         "blocks": [{"index": 0, "verdict": "grounded"}]},
+    ], knowledge=source)
+    assert source.searches == ["Выбрать панель Альфа"]
+    assert len(calls) == 5 and turn.agent_documents
+    assert calls[-1][1]["proposed"]["blocks"][0]["references"][0]["quote"] == step
+
+
+def test_compact_hints_only_use_current_collection_metadata():
+    knowledge, state = provider(revoked=True)
+    hints = knowledge.workplace_hints("Не печатается PDF в Acrobat")
+    assert any("Acrobat" in title for title in hints)
+    assert len(json.dumps(hints, ensure_ascii=False)) <= 900
+    assert knowledge.workplace_hints("Не печатается PDF в Acrobat") == []
+    assert all("/files/" not in str(request.url) for request in state["calls"])
+
+
+def test_no_automatic_citations_for_substrings_or_ambiguous_lines():
+    action = AgentAction(action="reply", kind="instruction", blocks=[
+        {"text": "Выберите панель Альфа."}, {"text": "1. Выберите панель Альфа."}])
+    _attach_exact_evidence(action, {"a": approved(file_id="a"), "b": approved(file_id="b")})
+    assert not any(block.references for block in action.blocks)
+    _attach_exact_evidence(action, {"a": approved(file_id="a")})
+    assert not action.blocks[0].references
+    assert action.blocks[1].references[0].file_id == "a"
+
+
+def test_handoff_cannot_hide_behind_social_review():
+    turn, calls = exercise("Компьютер тормозит", [
+        {"decision": "conversation", "text": "Позвать специалиста?"}, {"verdict": "social"},
+        ask("Когда вы замечаете замедление?"), OK])
+    assert calls[2][1]["review_feedback"][0]["reason"] == "premature_handoff"
+    assert turn.agent_kind == "clarification"
+
+
+def test_new_subject_clears_difficulty_and_old_question():
+    first, _ = exercise("Я новичок, нужна помощь с принтером", [ask("Что видно на экране?"), OK])
+    assert first.flow["agent"]["plain_language"]
+    _, calls = exercise("Теперь не открывается программа", [
+        {"relation": "new"}, ask("Какая программа не открывается?"), OK], first.flow)
+    context = calls[-2][1]["context"]
+    assert not context["plain_language"] and "previous_question" not in context
+
+
+def test_mixed_reply_and_catalogue_timeout_do_not_force_another_question():
+    first, _ = exercise("Пропал доступ", [ask("Где возникла проблема?"), OK])
+    source = Sources()
+
+    def unavailable(_):
+        raise httpx.ReadTimeout("metadata")
+
+    source.workplace_hints = unavailable
+    _, calls = exercise("Я не разбираюсь, но вижу ошибку 403", [
+        {"relation": "current"}, ask("В какой программе видна ошибка?"), OK], first.flow, knowledge=source)
+    assert "search_knowledge" in calls[1][0]["properties"]["decision"]["enum"]
+    assert calls[1][1]["context"]["plain_language"]
+    assert "workplace_topics" not in calls[1][1]["context"]
+
+
+def test_offer_after_two_attempts_does_not_create_a_request():
+    first, _ = exercise("Не открывается файл", [ask("Какой файл не открывается?"), OK])
+    second, _ = exercise("Не знаю", [{"relation": "current"}, ask("Что видно рядом со значком?"), OK], first.flow)
+    third, calls = exercise("На экране пусто", [{"relation": "current"},
+                            {"decision": "conversation", "text": "Позвать специалиста?"}, {"verdict": "social"}],
+                            second.flow)
+    assert calls[-1][1]["allow_handoff"]
+    assert third.action == "AGENT_REPLY" and third.agent_kind == "conversation"
+
+
+@pytest.mark.parametrize("verdict,code", [("repeat", 1), ("useful", 0), ("invalid", 1)])
+def test_custom_quality_run_uses_local_and_checks_meaning(monkeypatch, capsys, verdict, code):
+    cfg = settings(talk_prompt_mode="local", talk_guided=True, llm_backend="openwebui", openwebui_api_key="test")
+    cfg.openwebui_knowledge_ids = ["test"]
+    monkeypatch.setattr(runner, "get_settings", lambda: cfg)
+    monkeypatch.setattr(runner, "session_factory", lambda: None)
+    monkeypatch.setattr(runner, "KnowledgeCatalog", lambda *_: None)
+    monkeypatch.setattr(runner, "TalkKnowledge", lambda *a, **kw: Sources())
+    monkeypatch.setattr(runner.sys, "stdin", StringIO('[{"message":"Исчез значок","expected":"clarification"}]'))
+
+    def handle(request):
+        body = json.loads(request.content)
+        schema = body["response_format"]["json_schema"]["schema"]["title"]
+        data = {"Intake": ask("Где раньше был значок?"), "DialogueReview": OK, "Quality": {"verdict": verdict}}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data[schema])}}]})
+
+    monkeypatch.setattr(runner, "OpenWebUILLM", lambda s: OpenWebUILLM(s, httpx.MockTransport(handle)))
+    assert runner.main(["--stdin", "--judge"]) == code
+    output = capsys.readouterr().out
+    assert "значок" not in output
+    row, total = [json.loads(line) for line in output.splitlines()]
+    assert row["quality"] == ("judge_error" if verdict == "invalid" else verdict)
+    assert total["mode"] == "local" and total["messages_sent"] == 0
+    assert total["dialogues_passed"] == 1 - code

@@ -14,7 +14,7 @@ from app.services.chat.task_card import filter_memory, obsolete, returning, snap
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
 from app.services.chat.talk_feedback import diagnosis_key, question_key, reorder_candidates, source_key
 from app.services.chat.task_state import is_unknown_answer, starts_new_task
-from app.services.llm.support_agent import AgentAction, TaskMemory
+from app.services.llm.support_agent import AgentAction, Reference, TaskMemory
 from app.services.llm.context_budget import ContextBudgetExceeded
 from app.services.nextcloud.interruption import is_resume_request
 from app.services.rag.query import normalized_query, source_compatible
@@ -23,6 +23,41 @@ from app.services.rag.talk import KnowledgeUnavailable
 
 PAGE_CHARS = 12000
 MAX_CLARIFICATIONS = 3
+_PLAIN_LANGUAGE = re.compile(
+    r"\b(?:не (?:разбираюсь|понимаю термин\w*|знаю как это называется)|"
+    r"(?:объясни\w*|скажи\w*|можно) (?:по)?проще|простыми словами|я нович\w*)\b", re.I)
+
+
+def _adapt_local(context, message, memory, saved, knowledge):
+    """A preference is scoped to the task. It is never evidence about a device."""
+    from app.services.chat.talk_dialogue import _simple_social
+
+    previous = saved.get("clarifications", [])
+    text = normalized_query(message)
+    unknown = is_unknown_answer(message)
+    difficulty = unknown or bool(_PLAIN_LANGUAGE.search(text))
+    context["plain_language"] = difficulty or bool(saved.get("plain_language"))
+    context["allow_handoff"] = (len(previous) >= 2 or bool(saved.get("sources"))
+                                or direct_intent(message) == "HUMAN")
+    if previous:
+        context["previous_question"] = memory["expected_reply"]
+    # Do not discard useful details in a mixed reply or intercept requests for a person.
+    difficulty_only = unknown or re.fullmatch(
+        r"(?:я )?" + _PLAIN_LANGUAGE.pattern + r"(?: в \w+)?(?: пожалуйста)?", text)
+    if (difficulty_only and previous and context["clarifications_left"] and not requests_support_form(message)
+            and not saved.get("sources")):
+        context["ask_observation"] = True
+    hints = getattr(knowledge, "workplace_hints", None)
+    if (callable(hints) and not saved.get("sources") and not context.get("ask_observation")
+            and not _simple_social(message) and direct_intent(message) != "HUMAN"):
+        try:
+            titles = hints((memory["goal"] + " " + message).strip()[:1000])
+            if titles:
+                context["workplace_topics"] = titles
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            event("talk.workplace_hints_unavailable")
+
+
 _MAIL_SETUP = re.compile(
     r"(?:(?:мне )?(?:нужно|надо|хочу)|как(?: мне)?|помогите|подскажите как)? ?"
     r"(?:настроить|подключить|добавить) (?:(?:рабочую|корпоративную|электронную) )?почту"
@@ -289,6 +324,20 @@ def _compact_search(payload):
     return changed
 
 
+def _attach_exact_evidence(action, complete):
+    """Only a unique verbatim match may supply an omitted citation. All review still applies."""
+    for block in action.blocks:
+        if block.references or not 10 <= len(block.text.strip()) <= 2000:
+            continue
+        quote = block.text.strip()
+        matches = [file_id for file_id, doc in complete.items()
+                   if quote in {line.strip() for line in doc.document["content"].splitlines()}
+                   and all(image.file_id == file_id for image in block.images)]
+        if len(matches) == 1:
+            block.references.append(Reference(file_id=matches[0], quote=quote))
+            event("talk.local_exact_citation")
+
+
 def _remember_diagnosis(turn, action, saved, message, goal):
     """Keep only bounded hashes for repetition detection and contextual feedback."""
     agent = turn.flow["agent"]
@@ -539,6 +588,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     needs_question = relation == "unclear"
     if local:
         agent_context["clarifications_left"] = max(0, MAX_CLARIFICATIONS - len(asked))
+        if not guided:
+            _adapt_local(agent_context, message, memory, saved, knowledge)
+            needs_question |= bool(agent_context.get("ask_observation"))
         if type(boundary) is not int:
             # Unscoped history from older sessions cannot establish conditions for a new request.
             agent_context["short_term"] = {"messages": []}
@@ -592,6 +644,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     model_calls = 0
     call_limit = min(settings.talk_agent_max_calls, 8) if guided else settings.talk_agent_max_calls
     invalid_actions = 0
+    pending_search = None
     last_reply_error = None
 
     def review_reply(review_payload):
@@ -624,7 +677,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 try:
                     if len(json.dumps(payload, ensure_ascii=False)) > limit:
                         raise ContextBudgetExceeded("ContextBudget")
-                    raw_action = llm.agent_action(payload)
+                    if pending_search:
+                        raw_action = AgentAction(action="search_knowledge", query=pending_search)
+                        pending_search = None
+                        model_calls -= 1
+                    else:
+                        raw_action = llm.agent_action(payload)
                     break
                 except ContextBudgetExceeded:
                     # This exception is raised before HTTP dispatch. Each fallback removes
@@ -690,6 +748,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 else:
                     raise ValueError("SearchAlreadyReturnedUseCandidatesOrRephrase")
                 verified_search |= not result.get("search_degraded", False)
+                if (local and not guided and verified_search and len(searches) >= 2 and not allowed
+                        and not result["candidates"] and not result.get("other_titles")):
+                    agent_context["allow_handoff"] = True
                 knowledge_failed |= bool(result.get("search_degraded", False))
                 allowed.update(item["file_id"] for item in result["candidates"])
                 allowed.update(result.get("other_titles", {}))
@@ -741,6 +802,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                             or question_key(action.blocks[0].text) in asked):
                         raise ValueError("RephraseClarification")
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
+                if local and not guided and action.kind == "instruction":
+                    _attach_exact_evidence(action, complete)
                 has_sources = first and (first["candidates"] or first.get("other_titles"))
                 if action.kind == "conversation" and (continuing_steps or has_sources) and len(asked) < MAX_CLARIFICATIONS:
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
@@ -768,6 +831,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                               }, review_context_limit=limit)
                 if local:
                     _remember_diagnosis(turn, action, saved, message, memory["goal"])
+                    if agent_context.get("plain_language") and not action.new_task:
+                        turn.flow["agent"]["plain_language"] = True
                     turn.flow["agent"]["start_sequence"] = boundary or next_sequence
                 if action.new_task or type(boundary) is int:
                     turn.flow["agent"]["start_sequence"] = max(next_sequence, boundary or 0) if action.new_task else boundary
@@ -803,12 +868,28 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "error_code": failure, "kind": action.kind,
                     "blocks": [] if needs_question else [block.model_dump() for block in action.blocks],
                 }
+                if local and not guided and failure == "RephraseClarification" and len(asked) < MAX_CLARIFICATIONS:
+                    agent_context["ask_observation"] = True
+                    payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000] if action.blocks else ""
+                    payload["reply_repair"]["feedback"] = [{"index": 0, "reason": "RephraseClarification"}]
                 if isinstance(error, ReplyReviewRejected):
                     payload["reply_repair"]["feedback"] = error.feedback
                     event("talk.agent_review_rejected", feedback=error.feedback)
-                    if local and action.kind == "clarification" and len(action.blocks) == 1:
+                    reasons = {row["reason"] for row in error.feedback}
+                    if (local and not guided and reasons == {"already_answered"} and not searches
+                            and relation != "unclear" and not agent_context.get("ask_observation")):
+                        pending_search = " ".join(dict.fromkeys(filter(None, [memory["goal"], message])))[:1000]
+                        needs_question = False
+                        payload.pop("clarify_only", None)
+                        payload.pop("reply_repair", None)
+                        event("talk.local_search_after_confirmation")
+                        continue
+                    elif local and action.kind in {"clarification", "conversation"} and len(action.blocks) == 1:
                         needs_question = True
                         payload["clarify_only"] = True
+                        if not guided and reasons & {"same_question", "too_complex", "premature_handoff",
+                                                     "foreign_assumption"} and len(asked) < MAX_CLARIFICATIONS:
+                            agent_context["ask_observation"] = True
                         payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000]
                 if isinstance(error, UnprovenLiteral):
                     payload["reply_repair"]["unsupported_literal"] = {"index": error.index, "value": error.value}

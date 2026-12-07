@@ -233,6 +233,10 @@ class SuccessfulTalkKnowledge:
         return self.delegate.search_candidates(query)
 
     @property
+    def workplace_hints(self):
+        return getattr(self.delegate, "workplace_hints", None)
+
+    @property
     def prefetch_candidates(self):
         return getattr(self.delegate, "prefetch_candidates", None)
 

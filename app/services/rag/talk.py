@@ -584,6 +584,40 @@ class TalkKnowledge:
             report_failure(failure)
             raise failure from None
 
+    def workplace_hints(self, query):
+        """Only current, approved titles. No document bodies, cached permissions or employee history."""
+        from time import monotonic
+
+        from app.services.chat.memory import _redact
+        from app.services.rag.query import catalog_search_terms
+
+        terms = catalog_search_terms(query)
+        if not terms:
+            return []
+        deadline = monotonic() + 2.0
+
+        def limit_metadata(request):
+            left = deadline - monotonic()
+            if left <= 0:
+                raise httpx.ReadTimeout("WorkplaceMetadataTimeout")
+            for key, value in request.extensions.get("timeout", {}).items():
+                request.extensions["timeout"][key] = left if value is None else min(value, left)
+
+        with self._client() as client:
+            client.event_hooks["request"].append(limit_metadata)
+            files = self._files(client)
+        ranked = {}
+        for item in files.values():
+            title = item["filename"].rsplit(".", 1)[0].replace("_", " ")
+            title = re.sub(r"^\s*\d+[. -]*", "", " ".join(title.split()))
+            if not title or _redact(title) != title or re.search(r"@|://|[\\/]|\d{7,}", title):
+                continue
+            title = title[:100]
+            overlap = terms & catalog_search_terms(title)
+            if overlap:
+                ranked[title] = len(overlap)
+        return sorted(ranked, key=lambda title: (-ranked[title], title))[:8]
+
     def prefetch_candidates(self, query):
         return self._agent_candidates(query, initial=True)
 

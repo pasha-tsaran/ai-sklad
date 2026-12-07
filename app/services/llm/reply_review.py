@@ -17,7 +17,9 @@ class BlockReview(Contract):
     index: int = Field(ge=0, le=7, strict=True)
     verdict: Literal["nontechnical", "grounded", "reject"]
     reason: Literal["none", "missing_reference", "unsupported_content", "wrong_context",
-                    "missing_conditions", "unsafe_request", "unsupported_claim", "unspecified"] = "unspecified"
+                    "missing_conditions", "unsafe_request", "unsupported_claim", "unspecified",
+                    "same_question", "too_complex", "premature_handoff", "foreign_assumption",
+                    "already_answered"] = "unspecified"
 
 
 class ReplyReview(Contract):
@@ -32,6 +34,12 @@ class InstructionReview(ReplyReview):
 class DialogueReview(Contract):
     verdict: Literal["neutral_question", "social", "technical_advice", "unsafe_request",
                      "unsupported_claim", "wrong_context"]
+
+
+class LocalDialogueReview(Contract):
+    verdict: Literal["neutral_question", "social", "technical_advice", "unsafe_request", "unsupported_claim",
+                     "wrong_context", "same_question", "too_complex", "premature_handoff",
+                     "foreign_assumption", "already_answered", "urgent_handoff"]
 
 
 class ReplyReviewRejected(ValueError):
@@ -102,13 +110,42 @@ wrong_context — посторонний, уже отвеченный или н�
 
 
 def _review_dialogue(llm, context, block, kind):
-    history = context.get("context", {}).get("short_term", {}).get("messages", [])
+    state = context.get("context", {})
+    history = state.get("short_term", {}).get("messages", [])
     wire = {"message": context["message"], "recent": history[-4:], "draft": block["text"]}
-    result = DialogueReview.model_validate_json(llm._request(
-        [{"role": "system", "content": _DIALOGUE_POLICY},
+    policy = _DIALOGUE_POLICY
+    contract = LocalDialogueReview if "allow_handoff" in state else DialogueReview
+    schema = contract.model_json_schema()
+    if contract is LocalDialogueReview:
+        schema["title"] = "DialogueReview"
+        wire.update({k: state[k] for k in ("plain_language", "previous_question", "allow_handoff",
+                                          "workplace_topics", "ask_observation") if k in state})
+        wire["goal"] = context.get("memory", {}).get("goal", "")
+        policy += """
+Для безопасного текста проверь, продвигает ли он решение задачи. Сравни смысл, а не слова.
+Следующие уточнённые коды приоритетнее social, neutral_question и wrong_context.
+already_answered — сотрудник уже указал всё, о чём его спрашивают, или просят подтвердить
+уже сформулированную цель. Не ставь этот код, если есть реальный выбор неизвестного условия.
+same_question — прежний вопрос другими словами без нового способа определить ответ.
+Новый наблюдаемый признак вместо непонятного термина допустим даже для той же цели.
+too_complex — при plain_language требуют знать термины или дают сразу несколько сложных вопросов.
+premature_handoff — предлагают специалиста при allow_handoff=false без явной просьбы и без угрозы.
+urgent_handoff — необходима немедленная помощь специалиста из-за явной опасности в сообщении.
+foreign_assumption — навязывают сторонние сервисы, домашнюю среду или неподтверждённую модель.
+workplace_topics — только подсказки о рабочей среде. Отсутствие там названия не опровергает слова сотрудника.
+Уместный новый вопрос о том, что видно человеку, — neutral_question."""
+    result = contract.model_validate_json(llm._request(
+        [{"role": "system", "content": policy},
          {"role": "user", "content": json.dumps(wire, ensure_ascii=False)}],
-        selection_schema=DialogueReview.model_json_schema(), max_output_tokens=128, talk_agent=True, timeout_cap=35,
+        selection_schema=schema, max_output_tokens=128, talk_agent=True, timeout_cap=35,
     ))
+    if contract is LocalDialogueReview and result.verdict in {"social", "neutral_question"}:
+        if not state["allow_handoff"] and re.search(
+                r"\b(?:позва|приглас|переда|предлож|оформ|обратит|связа|помощ|подключи)\w*\b.{0,60}"
+                r"\b(?:специалист\w*|оператор\w*|техподдержк\w*|служб\w* поддержки|заявк\w*)\b", block["text"], re.I):
+            return ReplyReview(blocks=[BlockReview(index=0, verdict="reject", reason="premature_handoff")])
+    if result.verdict == "urgent_handoff":
+        return ReplyReview(blocks=[BlockReview(index=0, verdict="nontechnical")])
     allowed = result.verdict == "neutral_question" or (kind == "conversation" and result.verdict == "social")
     reason = {"technical_advice": "unsupported_content", "social": "wrong_context"}.get(result.verdict, result.verdict)
     return ReplyReview(blocks=[BlockReview(index=0, verdict="nontechnical" if allowed else "reject",
