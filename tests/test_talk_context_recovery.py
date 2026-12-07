@@ -8,6 +8,94 @@ from tests.test_agent_dialogue import Agent, Sources, answer, approved, read, se
 from tests.test_talk_dialogue import assistants, talk as talk
 
 
+def test_local_talk_fits_large_profile_and_lets_model_clarify_search_read_and_review(talk):
+    from app.services.llm.context_budget import _estimate
+    from tests.test_talk_dialogue import KB
+
+    shared = "я" * 15732 + "a" * 4527
+    assert len(shared) == 20259 and _estimate(shared) == 11997
+    config = talk.settings
+    config.talk_prompt_mode = "local"
+    config.talk_dialogue_mode = "agent"
+    config.llm_backend = "openwebui"
+    config.openwebui_sync_profile = True
+    config.openwebui_api_key = settings(openwebui_api_key="test").openwebui_api_key
+    doc = approved()
+    step = "В Outlook выберите пункт «Добавить учётную запись»."
+    doc.document["content"] = step
+    knowledge = Sources([doc])
+    knowledge.prefetch_candidates = knowledge.search_candidates
+    goal = "Мне нужно настроить почту на компьютере"
+    questions = ["Как называется программа для почты?", "Что написано сверху в окне?"]
+    reviews = []
+    actions = []
+
+    def handle(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={
+                "id": config.openwebui_profile_id, "is_active": True, "base_model_id": "test-base",
+                "params": {"system": shared, "num_ctx": 16384},
+                "meta": {"knowledge": [{"type": "collection", "id": KB}]},
+            })
+        body = json.loads(request.content)
+        assert body["model"] == "test-base"
+        assert shared not in str(body) and body["params"]["num_ctx"] == 16384
+        wire = json.loads(body["messages"][-1]["content"])
+        if "proposed" in wire:
+            reviews.append(wire)
+            verdict = "grounded" if wire["documents"] else "nontechnical"
+            result = {"blocks": [{"index": 0, "verdict": verdict}]}
+        elif "recent" in wire:
+            result = {"relation": "current"}
+        else:
+            actions.append(wire)
+            if len(actions) <= 2:
+                question = questions[len(actions) - 1]
+                result = {"action": "reply", "kind": "clarification", "blocks": [{"text": question}],
+                          "memory": {"goal": goal, "expected_reply": question}}
+            elif not wire["tool_results"]:
+                assert wire["memory"]["goal"] == goal
+                assert wire["message"] == "У меня Outlook"
+                result = {"action": "search_knowledge", "query": "Настройка почты Outlook"}
+            elif len(wire["tool_results"]) == 1:
+                result = {"action": "read_instruction", "file_id": "doc1"}
+            else:
+                result = {"action": "reply", "kind": "instruction", "blocks": [
+                    {"text": step, "references": [{"file_id": "doc1", "quote": step}]}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    llm = OpenWebUILLM(config, httpx.MockTransport(handle))
+    for number, message in enumerate([goal, "Я не разбираюсь в компьютерах", "У меня Outlook"], 1):
+        talk.incoming(message, number)
+        assert talk.process(knowledge, llm)
+    assert [text for text, _ in assistants(talk.snapshot())][:3] == [*questions, step]
+    assert len(actions) == 5 and len(reviews) == 3
+    assert knowledge.searches == ["Настройка почты Outlook"]
+    assert reviews[-1]["documents"][0]["content"] == step
+
+
+def test_local_mode_requires_search_before_reporting_missing_instructions():
+    knowledge = Sources()
+    knowledge.prefetch_candidates = knowledge.search_candidates
+    model = Agent({"action": "reply", "kind": "no_knowledge", "blocks": [{"text": "Нет инструкции."}]},
+                  {"action": "reply", "kind": "clarification", "blocks": [{"text": "Что видно на экране?"}]})
+    turn = run_agent("Мне нужно настроить почту на компьютере", {}, {}, model, knowledge,
+                     settings(talk_prompt_mode="local"))
+    assert model.payloads[1]["tool_results"][-1]["error"] == "SearchKnowledgeBeforeNoKnowledge"
+    assert turn.blocks == [("Что видно на экране?", None)]
+
+
+def test_local_mode_keeps_ambiguous_task_boundary():
+    model = Agent({"action": "search_knowledge", "query": "old issue"},
+                  {"action": "reply", "kind": "clarification", "blocks": [{"text": "Это про почту?"}]})
+    model.classify_task_relation = lambda *args: "unclear"
+    knowledge = Sources()
+    flow = {"agent": {"memory": {"goal": "Настроить почту"}}}
+    turn = run_agent("А здесь?", flow, {}, model, knowledge, settings(talk_prompt_mode="local"))
+    assert not knowledge.searches and model.payloads[0]["context"]["task_relation"] == "unclear"
+    assert turn.blocks == [("Это про почту?", None)]
+
+
 def test_mail_setup_from_talk_after_user_says_they_do_not_know(talk):
     talk.settings.talk_dialogue_mode = "agent"
     talk.settings.openwebui_num_ctx = 16384

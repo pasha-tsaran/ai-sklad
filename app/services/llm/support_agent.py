@@ -196,6 +196,9 @@ def agent_action(llm, payload):
     import json
 
     shared = getattr(llm.settings, "openwebui_system_prompt", "")
+    local = getattr(llm.settings, "talk_prompt_mode", "profile") == "local"
+    if local:
+        shared = ""
     protocol = """Канал: Nextcloud Talk. Верни только JSON по переданной схеме AgentAction.
 Доступны search_knowledge(query), read_instruction(file_id, offset), reply(kind, blocks, memory),
 request_support(consent_evidence). Результаты инструментов приходят в tool_results.
@@ -254,6 +257,15 @@ evidence:NUMBER из нужного read_instruction, не придумывай 
 Если пока нельзя дать подтверждённые шаги, задай один короткий вопрос о наблюдаемом факте,
 который поможет выбрать инструкцию, без команд, предположений и просьбы сообщить пароль.
 Даже исправленный ответ должен пройти проверку; отклонённый черновик нельзя считать выполненным шагом.
+"""
+    if local:
+        wire_rules += """
+Сам решай, достаточно ли сведений для поиска. Если выбор зависит от неизвестного условия,
+сформулируй один простой вопрос своими словами и сохрани цель и ожидаемый ответ в memory.
+Если сотрудник не знает терминов, спроси иначе, по тому, что он видит на экране или устройстве.
+Короткий ответ свяжи с целью и предыдущим вопросом. Для поиска объедини цель и уточнения.
+При context.task_relation=unclear уточни связь с прошлой задачей без технических действий.
+Сам вызывай search_knowledge, затем read_instruction. Перед no_knowledge проверь базу.
 """
     messages = [{"role": "system", "content": ((shared + "\n\n" + protocol) if shared else SYSTEM)
                  + wire_rules + review_rules},

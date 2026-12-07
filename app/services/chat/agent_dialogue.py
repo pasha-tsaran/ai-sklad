@@ -354,9 +354,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     continuing_steps = bool(not force_new and saved.get("sources") and memory["next_step"] and is_resume_request(message))
     recent = context.get("short_term", {}).get("messages", [])
     next_sequence = sequence
+    local = settings.talk_prompt_mode == "local"
     try:
-        direct_reply = _approved_outlook_reply(message, knowledge, next_sequence)
-        if direct_reply is None and not force_new:
+        direct_reply = None if local else _approved_outlook_reply(message, knowledge, next_sequence)
+        if not local and direct_reply is None and not force_new:
             direct_reply = _approved_windows_screen_reply(message, memory, flow, knowledge)
     except KnowledgeUnavailable as error:
         event("talk.agent_direct_instruction_failed", error_code=error.code)
@@ -366,11 +367,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             return direct_reply
     feedback = context.get("agent_feedback", {})
     prefetch = getattr(knowledge, "prefetch_candidates", None)
-    clarification = {} if force_new else flow
+    # Keep task memory, but ignore pending scripted questions from an earlier mode.
+    clarification = {} if force_new or local else flow
     mail_pending = clarification.get("mail_setup_goal")
     text = normalized_query(message)
     mail_answer = bool(mail_pending and _MAIL_CLIENT.fullmatch(text))
-    if callable(prefetch) and _MAIL_SETUP.fullmatch(text) and (
+    if not local and callable(prefetch) and _MAIL_SETUP.fullmatch(text) and (
             force_new or not saved.get("card", {}).get("mail_client")):
         question = ("Как вы хотите открывать почту — в браузере или в отдельной программе, например Outlook? "
                     "Если не знаете, так и напишите.")
@@ -404,7 +406,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     light_goal, light_model = _scanner_light_request(message, {} if relation == "new" else flow)
     initial_result = None
     searches = {}
-    if (callable(prefetch) and not continuing_steps and normalized_query(message) and not _simple_social(message)
+    if (not local and callable(prefetch) and not continuing_steps and normalized_query(message) and not _simple_social(message)
             and not _step_confirmed(message) and not requests_support_form(message)):
         query = " ".join(search_message.split())[:1000]
         if scheme:
@@ -480,7 +482,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 relation = "new"
             else:
                 return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
-    if relation == "unclear":
+    if relation == "unclear" and not local:
         return Turn("REPLY", [("Это продолжение предыдущего вопроса или новая задача? Уточните, пожалуйста.", None)],
                     flow=copy.deepcopy(flow))
     if relation == "new":
@@ -489,7 +491,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         flow, saved, memory = {}, {}, TaskMemory().model_dump()
         # Persist the boundary even if knowledge is unavailable for the new task.
         flow = {"agent": {"version": 1, "memory": memory, "sources": [], "start_sequence": boundary}}
-    if not memory["goal"] and _SCREEN_REQUEST.fullmatch(normalized_query(message)):
+    if not local and not memory["goal"] and _SCREEN_REQUEST.fullmatch(normalized_query(message)):
         flow = {"agent": {"version": 1, "sources": [], "start_sequence": boundary or next_sequence,
                           "memory": TaskMemory(goal=message[:1000], expected_reply="Тип устройства").model_dump()},
                 "query": message}
@@ -504,6 +506,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                      {key: value for key, value in context.items() if key != "agent_feedback"})
     if card:
         agent_context["task_card"] = card
+    if relation == "unclear":
+        agent_context["task_relation"] = "unclear"
     if type(boundary) is int and relation != "new" and not restoring:
         snippets = [row for row in short.get("summary", []) if row.get("sequence", 0) >= boundary]
         if snippets:
@@ -608,6 +612,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             break
         event("talk.agent_action", action=action.action, call=model_calls)
         try:
+            if relation == "unclear" and (action.action != "reply" or action.kind != "clarification"):
+                raise ValueError("ClarifyTaskRelationBeforeProceeding")
             if action.action == "search_knowledge":
                 if not action.query.strip():
                     raise ValueError("EmptySearchQuery")
@@ -660,6 +666,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     raise ValueError("TrySearchByDifferentWordsOrActionsBeforeNoKnowledge")
                 if action.kind == "no_knowledge" and knowledge_failed and not verified_search:
                     raise KnowledgeUnavailable("SearchCouldNotBeVerified")
+                if local and action.kind == "no_knowledge" and not verified_search:
+                    raise ValueError("SearchKnowledgeBeforeNoKnowledge")
                 if action.kind == "instruction" and callable(prefetch):
                     used_ids = {ref.file_id for block in action.blocks for ref in block.references}
                     if len(used_ids) == 1:

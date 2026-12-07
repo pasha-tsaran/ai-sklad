@@ -181,7 +181,8 @@ def main(argv=None):
                 turn = run_agent(args.check_question, {}, {}, OpenWebUILLM(snapshot), knowledge, snapshot)
             sources = [doc.document["source"]["filename"] for doc in turn.agent_documents]
             outcome = "reply_with_source" if sources else ("dialogue" if turn.action == "AGENT_REPLY" else "no_instruction")
-            print(json.dumps({"outcome": outcome, "sources": sources, "images": sum(img is not None for _, img in turn.blocks),
+            print(json.dumps({"outcome": outcome, "prompt_mode": snapshot.talk_prompt_mode,
+                              "sources": sources, "images": sum(img is not None for _, img in turn.blocks),
                               "messages_sent": 0, "seconds": round(time.monotonic() - started, 2)}, ensure_ascii=False))
             return 0 if outcome != "no_instruction" else 1
         if args.check_model:
