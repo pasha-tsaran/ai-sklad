@@ -45,6 +45,9 @@ def test_local_talk_fits_large_profile_and_lets_model_clarify_search_read_and_re
             reviews.append(wire)
             verdict = "grounded" if wire["documents"] else "nontechnical"
             result = {"blocks": [{"index": 0, "verdict": verdict}]}
+            if wire["documents"]:
+                assert "applicability" in body["response_format"]["json_schema"]["schema"]["required"]
+                result.update(applicability="confirmed", user_quotes=["У меня Outlook"])
         elif "recent" in wire:
             result = {"relation": "current"}
         else:

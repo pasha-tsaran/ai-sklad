@@ -246,6 +246,7 @@ def load_context(session, incident, settings):
                 continue
             record.facts = facts
             records.append(record)
+    freshness_cutoff = current_time - timedelta(hours=24)
     context = {
         "authority": _AUTHORITY,
         "incident": {
@@ -259,7 +260,8 @@ def load_context(session, incident, settings):
         "short_term": {
             "summary": summary,
             "messages": [
-                {"sequence": message.sequence, "role": message.role, "content": _clip(message.content, 2000)}
+                {"sequence": message.sequence, "role": message.role, "content": _clip(message.content, 2000),
+                 **({"stale": True} if message.role == "user" and _utc(message.created_at) < freshness_cutoff else {})}
                 for message in recent
             ],
             "attempts": [

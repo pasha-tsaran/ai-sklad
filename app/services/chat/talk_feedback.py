@@ -83,8 +83,16 @@ def source_key(source):
     return ":".join(fields) if all(isinstance(value, str) and value for value in fields) else None
 
 
-def learned_feedback(session, account_id, message):
+def diagnosis_key(message, previous=None):
+    """Bind a short follow-up to the exact preceding user request, without storing its text."""
     key = question_key(message)
+    if not key or not previous:
+        return key
+    return hashlib.sha256(f"diagnosis:{previous}:{key}".encode()).hexdigest()
+
+
+def learned_feedback(session, account_id, message, *, previous=None):
+    key = diagnosis_key(message, previous)
     if key is None:
         return {}
     rows = session.execute(

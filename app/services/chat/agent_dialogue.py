@@ -12,7 +12,7 @@ from app.services.chat.memory import _redact
 from app.services.chat.agent_memory import grounded_memory
 from app.services.chat.task_card import filter_memory, obsolete, returning, snapshot, topic, update_card
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
-from app.services.chat.talk_feedback import reorder_candidates, source_key
+from app.services.chat.talk_feedback import diagnosis_key, question_key, reorder_candidates, source_key
 from app.services.chat.task_state import is_unknown_answer, starts_new_task
 from app.services.llm.support_agent import AgentAction, TaskMemory
 from app.services.llm.context_budget import ContextBudgetExceeded
@@ -22,6 +22,7 @@ from app.services.rag.talk import KnowledgeUnavailable
 
 
 PAGE_CHARS = 12000
+MAX_CLARIFICATIONS = 3
 _MAIL_SETUP = re.compile(
     r"(?:(?:мне )?(?:нужно|надо|хочу)|как(?: мне)?|помогите|подскажите как)? ?"
     r"(?:настроить|подключить|добавить) (?:(?:рабочую|корпоративную|электронную) )?почту"
@@ -275,7 +276,7 @@ def _compact_search(payload):
     """Remove discovery metadata only, never original text, captions or review evidence."""
     changed = False
     for row in payload["tool_results"]:
-        if row["tool"] != "search_knowledge" or "result" not in row:
+        if row.get("tool") != "search_knowledge" or "result" not in row:
             continue
         result = row["result"]
         candidates = result["candidates"]
@@ -286,6 +287,29 @@ def _compact_search(payload):
             row["result"] = compact
             changed = True
     return changed
+
+
+def _remember_diagnosis(turn, action, saved, message, goal):
+    """Keep only bounded hashes for repetition detection and contextual feedback."""
+    agent = turn.flow["agent"]
+    prior = {} if action.new_task else saved
+    asked = prior.get("clarifications", [])
+    key = diagnosis_key(message, prior.get("clarification_key"))
+    if action.kind == "clarification":
+        text = action.blocks[0].text
+        agent["clarifications"] = [*asked, question_key(text)]
+        agent["clarification_key"] = key
+        agent["memory"]["expected_reply"] = _redact(text)[:500]
+        if not agent["memory"]["goal"]:
+            agent["memory"]["goal"] = _redact(message if action.new_task else goal or message)[:1000]
+        turn.flow["query"] = agent["memory"]["goal"]
+    elif action.kind == "instruction":
+        agent["diagnosis_key"] = key
+    elif action.kind == "conversation" and asked:
+        agent["clarifications"] = asked
+        agent["clarification_key"] = prior.get("clarification_key")
+    event("talk.diagnosis", kind=action.kind, clarifications=len(agent.get("clarifications", [])),
+          sources=len(turn.agent_documents))
 
 
 def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=False):
@@ -486,6 +510,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         return Turn("REPLY", [("Это продолжение предыдущего вопроса или новая задача? Уточните, пожалуйста.", None)],
                     flow=copy.deepcopy(flow))
     if relation == "new":
+        if local and saved.get("clarification_key"):
+            feedback = {}
         card = update_card({}, message, sequence)
         boundary, recent = max(next_sequence, boundary or 0), []
         flow, saved, memory = {}, {}, TaskMemory().model_dump()
@@ -508,6 +534,13 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         agent_context["task_card"] = card
     if relation == "unclear":
         agent_context["task_relation"] = "unclear"
+    asked = saved.get("clarifications", []) if local else []
+    needs_question = relation == "unclear"
+    if local:
+        agent_context["clarifications_left"] = max(0, MAX_CLARIFICATIONS - len(asked))
+        if type(boundary) is not int:
+            # Unscoped history from older sessions cannot establish conditions for a new request.
+            agent_context["short_term"] = {"messages": []}
     if type(boundary) is int and relation != "new" and not restoring:
         snippets = [row for row in short.get("summary", []) if row.get("sequence", 0) >= boundary]
         if snippets:
@@ -612,8 +645,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             break
         event("talk.agent_action", action=action.action, call=model_calls)
         try:
-            if relation == "unclear" and (action.action != "reply" or action.kind != "clarification"):
-                raise ValueError("ClarifyTaskRelationBeforeProceeding")
+            if needs_question:
+                expected_kind = "clarification" if len(asked) < MAX_CLARIFICATIONS else "conversation"
+                if action.action != "reply" or action.kind != expected_kind:
+                    raise ValueError("ClarifyBeforeInstruction" if expected_kind == "clarification" else "ClarificationLimit")
             if action.action == "search_knowledge":
                 if not action.query.strip():
                     raise ValueError("EmptySearchQuery")
@@ -658,9 +693,17 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     raise ValueError("SupportRequestNeedsUserConsent")
                 return _profile_form_request(flow, context)
             else:
+                if local and action.kind != "instruction" and any(b.references or b.images for b in action.blocks):
+                    raise ValueError("UseInstructionWithReferencesOrAskClarification")
+                if local and action.kind == "clarification":
+                    if len(asked) >= MAX_CLARIFICATIONS:
+                        raise ValueError("ClarificationLimit")
+                    if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
+                            or question_key(action.blocks[0].text) in asked):
+                        raise ValueError("RephraseClarification")
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 has_sources = first and (first["candidates"] or first.get("other_titles"))
-                if action.kind == "conversation" and (continuing_steps or has_sources):
+                if action.kind == "conversation" and (continuing_steps or has_sources) and len(asked) < MAX_CLARIFICATIONS:
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if action.kind == "no_knowledge" and first is not None and not tried_reformulation:
                     raise ValueError("TrySearchByDifferentWordsOrActionsBeforeNoKnowledge")
@@ -682,7 +725,11 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 turn = _reply(action, message, flow, memory, complete, knowledge,
                               reviewer=review_reply, review_context={
                                   "message": message, "context": agent_context, "memory": memory,
+                                  **({"check_applicability": True} if local and action.kind == "instruction" else {}),
                               }, review_context_limit=limit)
+                if local:
+                    _remember_diagnosis(turn, action, saved, message, memory["goal"])
+                    turn.flow["agent"]["start_sequence"] = boundary or next_sequence
                 if action.new_task or type(boundary) is int:
                     turn.flow["agent"]["start_sequence"] = max(next_sequence, boundary or 0) if action.new_task else boundary
                 return turn
@@ -696,6 +743,13 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "InvalidReplyReview" if isinstance(error, ValidationError) else str(error))
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
+            if local and failure in {"ClarifyBeforeInstruction", "RephraseClarification", "ClarificationLimit"}:
+                needs_question = True
+                # Only a question or a handoff offer can follow. Remove the rejected
+                # procedure and media so the repair does not overflow the window.
+                payload["tool_results"] = []
+                loaded.clear()
+                ranges.clear()
             event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure)
             if action.action == "reply":
                 from app.services.llm.reply_review import ReplyReviewRejected
@@ -705,7 +759,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 # It is model input for repair, not conversation history and not delivery content.
                 payload["reply_repair"] = {
                     "error_code": failure, "kind": action.kind,
-                    "blocks": [block.model_dump() for block in action.blocks],
+                    "blocks": [] if needs_question else [block.model_dump() for block in action.blocks],
                 }
                 if isinstance(error, ReplyReviewRejected):
                     payload["reply_repair"]["feedback"] = error.feedback

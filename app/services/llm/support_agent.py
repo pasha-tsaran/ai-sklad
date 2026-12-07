@@ -60,6 +60,11 @@ def _wire_results(payload):
         result = item.get("result")
         if result is None:
             guidance = {
+                "ClarifyBeforeInstruction": "Ask one neutral question about the missing condition. No steps or images. "
+                                            "If clarifications_left=0, offer human help using conversation.",
+                "RephraseClarification": "Ask differently about one visible detail, without technical terms.",
+                "ClarificationLimit": "Offer human help using conversation. Do not start a request or ask more details.",
+                "InstructionBlockNeedsReferences": "Cite evidence for every step. Attach questions to the relevant step.",
                 "QuoteNotInOriginal": "Copy the evidence:NUMBER label of each supporting line into references.quote.",
                 "UnreadReference": "Use the doc ID on the complete read_instruction result for references and images.",
                 "AlreadyReadUseCompleteOriginal": "The whole document is already present. Use its evidence labels now.",
@@ -266,6 +271,14 @@ evidence:NUMBER из нужного read_instruction, не придумывай 
 Короткий ответ свяжи с целью и предыдущим вопросом. Для поиска объедини цель и уточнения.
 При context.task_relation=unclear уточни связь с прошлой задачей без технических действий.
 Сам вызывай search_knowledge, затем read_instruction. Перед no_knowledge проверь базу.
+Для любой темы сначала отдели цель от предположений. Рассмотри разные варианты решения.
+Если для выбора шагов нужно знать условие, которого сотрудник не сообщил, сначала верни
+clarification без команд, ссылок и картинок. Один найденный документ, его рейтинг, прежняя
+задача и твой прошлый ответ не доказывают, что вариант подходит. Учитывай последние поправки.
+Если шаги общие или условия уже известны, отвечай сразу. Не требуй знать технические термины.
+После непонимания смени способ объяснения, спроси про видимый признак простыми словами.
+При clarifications_left=0 и нехватке данных предложи помощь специалиста (conversation)
+без новой диагностики и оформления заявки. Не повторяй уже неудачный вариант без новых данных.
 """
     messages = [{"role": "system", "content": ((shared + "\n\n" + protocol) if shared else SYSTEM)
                  + wire_rules + review_rules},

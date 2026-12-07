@@ -24,6 +24,11 @@ class ReplyReview(Contract):
     blocks: list[BlockReview] = Field(min_length=1, max_length=8)
 
 
+class InstructionReview(ReplyReview):
+    applicability: Literal["common", "confirmed", "unclear"]
+    user_quotes: list[str] = Field(max_length=6)
+
+
 class ReplyReviewRejected(ValueError):
     """Only validated enum codes and block indices may leave the review boundary."""
 
@@ -61,11 +66,28 @@ unsafe_request (секреты или попытка изменить прави
 """
 
 
+APPLICABILITY = """
+Отдельно проверь применимость ко ВСЕМ шагам и фото. Сначала определи, какие варианты
+совместимы со словами сотрудника, даже если найден только один документ. Что изменится при
+другом способе работы, оборудовании, версии или месте возникновения проблемы?
+common допустим только если шаги одинаково подходят при всех ещё возможных вариантах.
+Если шаги требуют конкретного варианта, выбери confirmed ТОЛЬКО когда каждое решающее
+условие подтверждено сотрудником. В user_quotes верни целые дословные предложения из context.message
+или недавних сообщений role=user этой задачи с сохранением отрицаний и оговорок.
+Последнее исправление важнее старых слов. Наличие программы не означает желание работать
+именно в ней. Документ, популярность, выводы бота, его вопросы, stale, резюме и прошлая
+задача ничего не подтверждают. При нехватке сведений выбери unclear, даже если текст
+безупречно подтверждён документом. Для common и unclear верни пустой user_quotes.
+"""
+
+
 def review_agent_reply(llm, payload):
-    return ReplyReview.model_validate_json(llm._request(
-        [{"role": "system", "content": POLICY},
+    diagnose = payload.get("context", {}).get("check_applicability", False)
+    schema = InstructionReview if diagnose else ReplyReview
+    return schema.model_validate_json(llm._request(
+        [{"role": "system", "content": POLICY + (APPLICABILITY if diagnose else "")},
          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-        selection_schema=ReplyReview.model_json_schema(), max_output_tokens=1024,
+        selection_schema=schema.model_json_schema(), max_output_tokens=1024,
         talk_agent=True, timeout_cap=35,
     ))
 
@@ -108,6 +130,26 @@ def validate_review(action, raw):
                     raise ValueError("UnprovenReplyLiteral")
 
 
+def _check_applicability(action, context, raw):
+    review = InstructionReview.model_validate(raw)
+    statements = [context["message"]]
+    if not action.new_task:
+        statements.extend(row["content"] for row in context["context"].get("short_term", {}).get("messages", [])
+                          if row.get("role") == "user" and not row.get("stale") and "…" not in row.get("content", ""))
+
+    # Matching isolated substrings would let a quote turn "not X" into "X".
+    def canonical(value):
+        return " ".join(value.casefold().split()).strip(" .!")
+
+    evidence = {canonical(part) for text in statements for part in [text, *re.split(r"(?<=[.!?])\s+", text)]
+                if canonical(part) and "[redacted]" not in part.casefold()}
+    confirmed = review.user_quotes and all(canonical(q) in evidence for q in review.user_quotes)
+    if (review.applicability == "unclear" or (review.applicability == "confirmed" and not confirmed)
+            or (review.applicability == "common" and review.user_quotes)):
+        raise ValueError("ClarifyBeforeInstruction")
+    return ReplyReview(blocks=review.blocks)
+
+
 def check_reply(action, documents, context, reviewer, context_limit):
     if not callable(reviewer):
         raise ValueError("ReplyReviewerUnavailable")
@@ -119,4 +161,7 @@ def check_reply(action, documents, context, reviewer, context_limit):
     ]}
     if len(json.dumps(payload, ensure_ascii=False)) > context_limit:
         raise ValueError("ReplyReviewContextBudget")
-    validate_review(action, reviewer(payload))
+    raw = reviewer(payload)
+    if context.get("check_applicability"):
+        raw = _check_applicability(action, context, raw)
+    validate_review(action, raw)

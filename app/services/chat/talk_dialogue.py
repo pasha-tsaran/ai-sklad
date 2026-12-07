@@ -2336,7 +2336,9 @@ def _claim(factory, settings, account_id):
                 awaiting = latest_bot == (prompt_id, "SENT")
             context["agent_awaiting_outcome"] = awaiting
             _, question = split_agent_feedback(inbox.content, awaiting=awaiting) if flow.get("source") else (None, None)
-            context["agent_feedback"] = learned_feedback(session, account.id, question or inbox.content)
+            prior = flow.get("agent", {}) if settings.talk_prompt_mode == "local" and not question else {}
+            context["agent_feedback"] = learned_feedback(
+                session, account.id, question or inbox.content, previous=prior.get("clarification_key"))
         context["channel_profile"] = channel_profile(room, incident.id)
         offer = (room.profile or {}).get(SUPPORT_OFFER_KEY, {})
         if offered_message := offer.get("message_id"):
@@ -2480,7 +2482,8 @@ def _finish_agent(session, room, incident, turn, pending, claimed, llm, settings
                 evidence={"title": primary.title, "version": primary.version, "chunk_id": primary.chunk_id,
                           "content": primary.content, "steps": primary.steps, "source": primary.source,
                           "talk_source": turn.agent_documents[0].document["source"],
-                          "feedback_question": question_key(turn.agent_question or claimed["message"]),
+                          "feedback_question": turn.flow["agent"].get("diagnosis_key") or
+                          question_key(turn.agent_question or claimed["message"]),
                           "agent_sources": [doc.document["source"] for doc in turn.agent_documents]},
             )
             session.add(pending)
