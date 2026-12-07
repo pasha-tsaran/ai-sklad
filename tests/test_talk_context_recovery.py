@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from app.services.chat.agent_dialogue import run_agent
 from app.services.llm.openwebui import OpenWebUILLM
@@ -41,7 +42,10 @@ def test_local_talk_fits_large_profile_and_lets_model_clarify_search_read_and_re
         assert body["model"] == "test-base"
         assert shared not in str(body) and body["params"]["num_ctx"] == 16384
         wire = json.loads(body["messages"][-1]["content"])
-        if "proposed" in wire:
+        if body["response_format"]["json_schema"]["schema"]["title"] == "DialogueReview":
+            reviews.append(wire)
+            result = {"verdict": "neutral_question"}
+        elif "proposed" in wire:
             reviews.append(wire)
             verdict = "grounded" if wire["documents"] else "nontechnical"
             result = {"blocks": [{"index": 0, "verdict": verdict}]}
@@ -100,13 +104,13 @@ def test_large_document_recovers_with_a_reviewed_question_without_reusing_eviden
                 "clarification", "conversation"]
             result = {"decision": "clarification", "text": "Какая программа не открывается?"}
         else:
-            assert schema == "ReplyReview" and not wire["documents"]
-            result = {"blocks": [{"index": 0, "verdict": "nontechnical"}]}
+            assert schema == "DialogueReview" and "documents" not in wire
+            result = {"verdict": "neutral_question"}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
 
     turn = run_agent("Не могу зайти в программу", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)),
                      Sources([doc]), config)
-    assert schemas == ["Intake", "AgentAction", "AgentAction", "Intake", "ReplyReview"]
+    assert schemas == ["Intake", "AgentAction", "AgentAction", "Intake", "DialogueReview"]
     assert turn.blocks == [("Какая программа не открывается?", None)] and not turn.agent_documents
 
 
@@ -136,14 +140,51 @@ def test_rejected_procedure_switches_to_question_only_grammar():
             assert "search_knowledge" not in schema["properties"]["decision"]["enum"]
             result = {"decision": "clarification", "text": "Где хотите открывать письма?"}
         else:
-            assert not wire["documents"]
-            result = {"blocks": [{"index": 0, "verdict": "nontechnical"}]}
+            assert "documents" not in wire
+            result = {"verdict": "neutral_question"}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
 
     turn = run_agent("Настроить почту", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)),
                      Sources([doc]), config)
-    assert calls == ["Intake", "AgentAction", "AgentAction", "InstructionReview", "Intake", "ReplyReview"]
+    assert calls == ["Intake", "AgentAction", "AgentAction", "InstructionReview", "Intake", "DialogueReview"]
     assert turn.blocks == [("Где хотите открывать письма?", None)]
+
+
+@pytest.mark.parametrize("bad,verdict", [
+    ("Попробуйте переустановить приложение. Помогло?", "technical_advice"),
+    ("Какой у вас пароль?", "unsafe_request"),
+    ("Я уже исправил ошибку. Получилось?", "unsupported_claim"),
+])
+def test_dialogue_review_rejects_disguised_advice_and_repairs_privately(bad, verdict, caplog):
+    config = settings(openwebui_num_ctx=16384, openwebui_api_key="test", talk_prompt_mode="local")
+    calls = []
+    good = "Как называется программа, в которую вы не можете войти?"
+
+    def handle(request):
+        body = json.loads(request.content)
+        schema = body["response_format"]["json_schema"]["schema"]
+        wire = json.loads(body["messages"][-1]["content"])
+        calls.append(schema["title"])
+        if len(calls) in (1, 3):
+            if len(calls) == 3:
+                assert wire["rejected_text"] == bad and wire["review_feedback"]
+                assert "search_knowledge" not in schema["properties"]["decision"]["enum"]
+            result = {"decision": "clarification", "text": bad if len(calls) == 1 else good}
+        else:
+            assert schema["title"] == "DialogueReview"
+            assert "grounded" not in schema["properties"]["verdict"]["enum"]
+            assert "documents" not in wire and "memory" not in wire
+            assert wire["draft"] == (bad if len(calls) == 2 else good)
+            result = {"verdict": verdict if len(calls) == 2 else "neutral_question"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    knowledge = Sources()
+    with caplog.at_level("INFO", logger="ai-support"):
+        turn = run_agent("Не могу зайти в программу", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)),
+                         knowledge, config)
+    assert not knowledge.searches and not knowledge.reads
+    assert turn.blocks == [(good, None)] and len(calls) == 4
+    assert bad not in str([getattr(r, "fields", {}) for r in caplog.records])
 
 
 def test_second_document_evicts_first_without_authorizing_invisible_steps():
@@ -162,6 +203,25 @@ def test_second_document_evicts_first_without_authorizing_invisible_steps():
     turn = run_agent("Нет связи", {}, {}, agent, Sources([older, newer]), settings(talk_prompt_mode="local"))
     assert agent.payloads[-1]["reply_repair"]["error_code"] == "UnreadReference"
     assert not turn.agent_documents
+
+
+def test_dialogue_review_never_releases_an_unchecked_draft():
+    config = settings(openwebui_num_ctx=16384, openwebui_api_key="test", talk_prompt_mode="local")
+    attempts = []
+
+    def handle(request):
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]["title"]
+        if schema == "Intake":
+            result = {"decision": "clarification", "text": "Какой у вас пароль?"}
+        else:
+            assert schema == "DialogueReview"
+            attempts.append(schema)
+            result = {"verdict": "grounded" if len(attempts) == 1 else "unsafe_request"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    turn = run_agent("Не могу войти", {}, {}, OpenWebUILLM(config, httpx.MockTransport(handle)), Sources(), config)
+    assert len(attempts) == 3 and turn.action == "REPLY"
+    assert "пароль" not in str(turn.blocks)
 
 
 def test_local_mode_requires_search_before_reporting_missing_instructions():

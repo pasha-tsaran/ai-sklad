@@ -777,7 +777,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 payload["tool_results"] = []
                 loaded.clear()
                 ranges.clear()
-            event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure)
+            event("talk.agent_action_rejected", action=action.action, call=model_calls, error_code=failure,
+                  kind=action.kind if action.action == "reply" else None)
             if action.action == "reply":
                 from app.services.llm.reply_review import ReplyReviewRejected, UnprovenLiteral
 
@@ -791,6 +792,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if isinstance(error, ReplyReviewRejected):
                     payload["reply_repair"]["feedback"] = error.feedback
                     event("talk.agent_review_rejected", feedback=error.feedback)
+                    if local and action.kind == "clarification" and len(action.blocks) == 1:
+                        needs_question = True
+                        payload["clarify_only"] = True
+                        payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000]
                 if isinstance(error, UnprovenLiteral):
                     payload["reply_repair"]["unsupported_literal"] = {"index": error.index, "value": error.value}
             if code in {"ReplyReviewerUnavailable", "CallLimit"} or (not local and code == "ReplyReviewContextBudget"):
