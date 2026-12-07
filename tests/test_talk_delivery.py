@@ -185,10 +185,93 @@ def test_stale_source_or_missing_private_binding_never_writes_and_does_not_retry
             session.get(TalkRoom, bound.room).enabled = False
     assert deliver_one(factory, settings(), sender)
     assert not sender.writes
-    assert not deliver_one(factory, settings(), sender)
+    if problem != "source_changed":
+        assert not deliver_one(factory, settings(), sender)
     rows = state(factory)
-    assert rows[0][0].status == "UNKNOWN" and rows[0][0].tries == 1
-    assert rows[0][1].delivery_status == "UNKNOWN" and rows[1][0].status == "PENDING"
+    assert rows[0][0].status == "CANCELLED" and rows[0][0].tries == 1
+    assert rows[0][1].delivery_status == "CANCELLED" and rows[1][0].status == "CANCELLED"
+
+
+def test_preflight_network_error_can_retry_without_unknown_delivery(factory, monkeypatch):
+    bound = bind(factory)
+    enqueue(factory, bound, source=SOURCE)
+    attempts = []
+
+    class Knowledge:
+        def __init__(self, _):
+            pass
+
+        def is_current(self, _):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise httpx.ConnectError("private upstream detail")
+            return True
+
+    monkeypatch.setattr("app.services.rag.talk.TalkKnowledge", Knowledge)
+    sender = Sender()
+    assert deliver_one(factory, settings(), sender)
+    assert not sender.writes
+    assert state(factory)[0][0].status == "PENDING"
+    assert deliver_one(factory, settings(), sender)
+    assert len(sender.writes) == 1 and state(factory)[0][0].status == "SENT"
+
+
+def test_preflight_retries_are_bounded_and_do_not_log_upstream_secrets(factory, monkeypatch):
+    bound = bind(factory)
+    enqueue(factory, bound, source=SOURCE)
+
+    class Knowledge:
+        def __init__(self, _):
+            pass
+
+        def is_current(self, _):
+            raise httpx.ConnectError("private upstream detail")
+
+    monkeypatch.setattr("app.services.rag.talk.TalkKnowledge", Knowledge)
+    sender = Sender()
+    for _ in range(3):
+        assert deliver_one(factory, settings(), sender)
+    assert not sender.writes
+    row = state(factory)[0][0]
+    assert (row.status, row.tries, row.error_code) == ("CANCELLED", 3, "PreflightUnavailable")
+    assert deliver_one(factory, settings(), sender)
+    assert len(sender.writes) == 1  # Safe notice has no source and does not restart the retry loop.
+    assert not deliver_one(factory, settings(), sender)
+
+
+def test_changed_source_cancels_remainder_and_allows_safe_notice(factory, monkeypatch):
+    bound = bind(factory)
+    enqueue(factory, bound, [("Старые шаги", photograph())], SOURCE)
+    approve(monkeypatch, current=False)
+    sender = Sender()
+    assert deliver_one(factory, settings(), sender)
+    assert not sender.writes
+    assert deliver_one(factory, settings(), sender)
+    assert len(sender.writes) == 1
+    assert "Старые шаги" not in sender.writes[0][2]
+    assert not deliver_one(factory, settings(), sender)
+    assert all(row.status in {"CANCELLED", "SENT"} for row, _ in state(factory))
+    enqueue(factory, bound, [("Новый ответ без источника", None)])
+    assert deliver_one(factory, settings(), sender)
+
+
+def test_preflight_identity_outage_cannot_generate_endless_safe_notices(factory):
+    bound = bind(factory)
+    enqueue(factory, bound)
+
+    class UnavailableSender(Sender):
+        def identity(self):
+            self.identity_calls += 1
+            if self.identity_calls % 2 == 0:
+                raise httpx.ConnectError('identity unavailable')
+            return UID
+
+    sender = UnavailableSender()
+    for _ in range(3):
+        assert deliver_one(factory, settings(), sender)
+    assert not deliver_one(factory, settings(), sender)
+    assert not sender.writes
+    assert len(state(factory)) == 1
 
 
 def test_ambiguous_write_blocks_later_text_and_photos_only_for_its_room(factory):
@@ -236,7 +319,7 @@ def test_incorrect_account_tag_cannot_deliver_another_incidents_private_text(fac
         session.get(Delivery, delivery_id).account_id = first.account
     sender = Sender(uid="first-service")
     assert deliver_one(factory, settings(), sender)
-    assert not sender.writes and state(factory)[0][0].status == "UNKNOWN"
+    assert not sender.writes and state(factory)[0][0].status == "CANCELLED"
 
 
 def test_late_previous_incident_ticket_acknowledgement_still_binds_same_private_conversation(factory):

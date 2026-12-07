@@ -291,21 +291,27 @@ def deliver_one(factory, settings, client=None):
             if binding is not None:
                 expected_employee = binding.employee_id
                 expected_service_id = session.get(TalkAccount, binding.account_id).username
+    send_started = False
+    preflight_error = "PreflightUnavailable"
     try:
         if settings.nextcloud_backend == "account":
             from app.services.nextcloud.account import AccountClient
 
             if expected_employee is None:
+                preflight_error = "PrivateRoomBindingMissing"
                 raise ValueError("PrivateRoomBindingMissing")
             sender = client or AccountClient(settings)
             if sender.identity() != expected_service_id:
+                preflight_error = "TalkServiceAccountChanged"
                 raise ValueError("TalkServiceAccountChanged")
             if provenance:
                 from app.services.rag.talk import TalkKnowledge
                 from app.services.llm.profile import profile_settings
 
                 if not TalkKnowledge(profile_settings(settings)).is_current(provenance):
+                    preflight_error = "ApprovedInstructionChanged"
                     raise ValueError("ApprovedInstructionChanged")
+            send_started = True
             if attachment:
                 method = sender.send_file if attachment.content_type == "message/rfc822" else sender.send_image
                 remote_id = method(room, content, message_id, attachment, expected_employee=expected_employee)
@@ -313,14 +319,52 @@ def deliver_one(factory, settings, client=None):
                 remote_id = sender.send(room, content, message_id, expected_employee=expected_employee)
         else:
             sender = client or TalkClient(settings)
+            send_started = True
             remote_id = (sender.send_image(room, content, message_id, attachment) if attachment
                          else sender.send(room, content, message_id))
         status, error = "SENT", None
     except Exception as exc:
         # A timeout can occur after the server accepted a message. Never blindly resend.
-        status, error, remote_id = "UNKNOWN", type(exc).__name__, None
+        if send_started:
+            status, error, remote_id = "UNKNOWN", type(exc).__name__, None
+        else:
+            status, error, remote_id = "CANCELLED", preflight_error, None
     with factory() as session, session.begin():
         delivery = session.get(Delivery, delivery_id)
+        if status == "CANCELLED" and error == "PreflightUnavailable" and delivery.tries < 3:
+            status = "PENDING"
+        if status == "CANCELLED":
+            _cancel_preflight_response(session, delivery, error)
         delivery.status, delivery.error_code, delivery.remote_id = status, error, remote_id
         session.get(Message, message_id).delivery_status = "DELIVERED_TALK" if status == "SENT" else status
     return True
+
+
+def _cancel_preflight_response(session, delivery, error):
+    """Cancel only definitely unstarted output; preserve ambiguous external writes."""
+    message = session.get(Message, delivery.message_id)
+    room = session.scalar(select(TalkRoom).where(
+        TalkRoom.account_id == delivery.account_id, TalkRoom.room_token == delivery.room_token,
+    ).with_for_update())
+    incident = session.scalar(select(Incident).where(Incident.id == message.incident_id).with_for_update())
+    remaining = session.scalars(select(Delivery).join(Message).where(
+        Delivery.account_id == delivery.account_id, Delivery.room_token == delivery.room_token,
+        Delivery.status == "PENDING", Message.incident_id == message.incident_id,
+        Message.sequence > message.sequence,
+    )).all()
+    for row in remaining:
+        row.status, row.error_code = "CANCELLED", error
+        session.get(Message, row.message_id).delivery_status = "CANCELLED"
+    if room is not None and room.incident_id == incident.id:
+        room.flow = {}
+        profile = dict(room.profile or {})
+        profile.pop("_active_response", None)
+        profile.pop("_paused_responses", None)
+        room.profile = profile
+        incident.version += 1
+        # A notice has no provenance: its own preflight failure must not enqueue another notice.
+        if room.enabled and delivery.provenance and error in {"ApprovedInstructionChanged", "PreflightUnavailable"}:
+            RoutedMessenger().send_blocks(session, incident.id, [(
+                "Не удалось подтвердить актуальность инструкции, поэтому оставшиеся шаги не отправлены. "
+                "Напишите вопрос ещё раз или «позвать специалиста».", None,
+            )])

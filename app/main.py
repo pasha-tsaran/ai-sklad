@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import text
 
 from app.api.routes import router
+from app.api.health import router as health_router
 from app.api.talk import router as talk_router
 from app.api.device import router as device_router
 from app.core.config import get_settings
@@ -11,6 +12,7 @@ from app.db import get_engine
 configure_logging()
 app = FastAPI(title="ai-support", version="0.6.0", description="Grounded support, personal Talk chats and mail drafts")
 app.include_router(router)
+app.include_router(health_router)
 app.include_router(talk_router)
 app.include_router(device_router)
 

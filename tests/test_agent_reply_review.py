@@ -307,3 +307,25 @@ def test_repeated_rejections_keep_latest_draft_and_explain_verification_failure(
     assert exhausted["last_reply_error"] == "ReplyReviewRejected"
     assert exhausted["calls"] == 4
     assert not turn.agent_documents
+
+
+def test_rejected_reply_has_at_most_two_repairs_even_with_large_call_budget(caplog):
+    from app.services.chat.agent_dialogue import REPLY_NOT_VERIFIED
+
+    action = {'action': 'reply', 'kind': 'clarification', 'blocks': [{'text': 'Непроверенный совет'}]}
+    agent = Agent(*[copy.deepcopy(action) for _ in range(10)])
+    reviews = []
+
+    def reject(payload):
+        reviews.append(payload)
+        return reviewed('reject')
+
+    agent.review_agent_reply = reject
+    with caplog.at_level('INFO', logger='ai-support'):
+        turn = run_agent('Помогите', {}, {}, agent, Sources(), settings(talk_agent_max_calls=12))
+    assert len(agent.payloads) == 3
+    assert len(reviews) == 3
+    assert turn.blocks == [(REPLY_NOT_VERIFIED, None)]
+    assert not turn.agent_documents
+    exhausted = next(r.fields for r in caplog.records if r.getMessage() == 'talk.agent_exhausted')
+    assert exhausted['error_code'] == 'ReplyRepairLimit'

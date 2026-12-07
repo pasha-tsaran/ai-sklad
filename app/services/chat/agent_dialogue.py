@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from app.core.logging import event
 from app.services.chat.memory import _redact
+from app.services.chat.agent_memory import grounded_memory
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
 from app.services.chat.talk_feedback import reorder_candidates, source_key
 from app.services.chat.task_state import starts_new_task
@@ -273,6 +274,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                      "next_step": str(flow.get("instruction_plan", {}).get("cursor", flow.get("next_offset", ""))),
                      "expected_reply": "Продолжение или вопрос по текущему шагу" if flow.get("source") else ""}
     memory = TaskMemory.model_validate(saved.get("memory", legacy_memory)).model_dump()
+    memory, _ = grounded_memory(memory, message, context, saved.get("fact_evidence", []))
     continuing_steps = bool(not force_new and saved.get("sources") and memory["next_step"] and is_resume_request(message))
     recent = context.get("short_term", {}).get("messages", [])
     next_sequence = max((row.get("sequence", 0) for row in recent), default=0) + 1
@@ -458,6 +460,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             # to the next model request, even if it happens to look like an error code.
             raise ValueError("InvalidReplyReview") from None
 
+    rejected_replies = 0
     for index in range(settings.talk_agent_max_calls):
         if model_calls >= settings.talk_agent_max_calls:
             failure = "CallLimit"
@@ -575,6 +578,11 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                     event("talk.agent_review_rejected", feedback=error.feedback)
             if code in {"ReplyReviewerUnavailable", "CallLimit", "ReplyReviewContextBudget"}:
                 break
+            if action.action == "reply":
+                rejected_replies += 1
+                if rejected_replies >= 3:  # Initial draft plus at most two repairs.
+                    failure = "ReplyRepairLimit"
+                    break
             if code == "InstructionChangedBeforeReply":
                 loaded.clear()
                 ranges.clear()
@@ -584,9 +592,9 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
     event("talk.agent_exhausted", calls=model_calls, error_code=failure, knowledge_failed=knowledge_failed,
           model_failed=model_failed, last_reply_error=last_reply_error)
     response = UNAVAILABLE if knowledge_failed and not model_failed else MODEL_UNAVAILABLE
-    if failure == "CallLimit" and last_reply_error in {
+    if failure == "ReplyRepairLimit" or (failure == "CallLimit" and last_reply_error in {
         "ReplyReviewRejected", "QuoteNotInOriginal", "UnprovenReplyLiteral", "ReviewedTechnicalBlockNeedsReferences",
-    }:
+    }):
         response = REPLY_NOT_VERIFIED
     return Turn("REPLY", [(response, None)],
                 flow=copy.deepcopy(flow))
@@ -653,6 +661,10 @@ def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None,
         if not knowledge.is_current(approved.document["source"]):
             raise KnowledgeUnavailable("InstructionChangedBeforeReply")
     next_memory = action.memory.model_dump() if action.memory is not None else memory
+    next_memory, fact_evidence = grounded_memory(
+        next_memory, message, {} if action.new_task else (review_context or {}).get("context", {}),
+        [] if action.new_task else flow.get("agent", {}).get("fact_evidence", []),
+    )
     if len(json.dumps(next_memory, ensure_ascii=False)) > 8000:
         raise ValueError("TaskMemoryTooLarge")
     next_memory = {key: [_redact(item) for item in value] if isinstance(value, list) else _redact(value)
@@ -662,7 +674,7 @@ def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None,
         previous_sources = []
     retained_sources = [doc.document["source"] for doc in used.values()] or previous_sources
     next_flow = {"agent": {"version": 1, "memory": next_memory,
-                           "sources": copy.deepcopy(retained_sources)},
+                           "sources": copy.deepcopy(retained_sources), "fact_evidence": fact_evidence},
                  "query": next_memory["goal"] or (None if action.new_task else flow.get("query")) or message}
     if retained_sources:
         next_flow["source"] = retained_sources[0]

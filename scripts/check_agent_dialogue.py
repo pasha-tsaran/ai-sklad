@@ -5,6 +5,7 @@ import json
 
 from app.core.config import Settings
 from app.services.chat.agent_dialogue import run_agent
+from app.services.chat.turn_budget import turn_budget
 from app.services.llm.openwebui import OpenWebUILLM
 from app.services.rag.talk import TalkKnowledge
 
@@ -13,18 +14,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turn", action="append", required=True, help="User message; repeat for a dialogue")
     args = parser.parse_args()
-    settings = Settings()
-    if settings.llm_backend != "openwebui" or not settings.openwebui_knowledge_ids:
-        parser.error("Configure LLM_BACKEND=openwebui and OPENWEBUI_KNOWLEDGE_IDS first")
-    model, knowledge = OpenWebUILLM(settings), TalkKnowledge(settings)
+    base_settings = Settings()
+    if base_settings.llm_backend != "openwebui":
+        parser.error("Configure LLM_BACKEND=openwebui first")
     flow, messages = {}, []
     for message in args.turn:
         if not message.strip() or len(message) > 6000:
             parser.error("Each turn must contain 1–6000 characters")
+        from app.services.llm.profile import profile_settings
+
+        settings = profile_settings(base_settings)
+        if not settings.openwebui_knowledge_ids:
+            parser.error("Configure approved knowledge in the profile or OPENWEBUI_KNOWLEDGE_IDS")
+        model, knowledge = OpenWebUILLM(settings), TalkKnowledge(settings)
         history = messages[-settings.memory_max_messages:]
         while history and len(json.dumps(history, ensure_ascii=False)) > settings.memory_max_chars:
             history = history[1:]
-        result = run_agent(message, flow, {"short_term": {"messages": history}}, model, knowledge, settings)
+        with turn_budget(settings.talk_turn_budget_seconds):
+            result = run_agent(message, flow, {"short_term": {"messages": history}}, model, knowledge, settings)
         flow = result.flow if result.flow is not None else flow
         blocks = [{"text": text, "image_description": picture.caption if picture else None,
                    "source": source} for (text, picture), source in zip(
