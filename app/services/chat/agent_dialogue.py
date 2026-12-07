@@ -13,7 +13,7 @@ from app.services.chat.agent_memory import grounded_memory
 from app.services.chat.task_card import filter_memory, obsolete, returning, snapshot, topic, update_card
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
 from app.services.chat.talk_feedback import reorder_candidates, source_key
-from app.services.chat.task_state import starts_new_task
+from app.services.chat.task_state import is_unknown_answer, starts_new_task
 from app.services.llm.support_agent import AgentAction, TaskMemory
 from app.services.llm.context_budget import ContextBudgetExceeded
 from app.services.nextcloud.interruption import is_resume_request
@@ -22,6 +22,12 @@ from app.services.rag.talk import KnowledgeUnavailable
 
 
 PAGE_CHARS = 12000
+_MAIL_SETUP = re.compile(
+    r"(?:(?:мне )?(?:нужно|надо|хочу)|как(?: мне)?|помогите|подскажите как)? ?"
+    r"(?:настроить|подключить|добавить) (?:(?:рабочую|корпоративную|электронную) )?почту"
+    r"(?: на (?:пк|компьютер[е]?|ноутбук[е]?))?"
+)
+_MAIL_CLIENT = re.compile(r"(?:через |в |у меня )?(?:outlook|аутлук|thunderbird|браузер[е]?|программ[аеу])")
 MODEL_UNAVAILABLE = ("Сейчас не удалось подготовить ответ. Ваш вопрос сохранён. "
                      "Если ждать неудобно, напишите «позвать специалиста».")
 REPLY_NOT_VERIFIED = ("Не удалось подтвердить ответ по инструкциям, поэтому не буду предлагать непроверенные действия. "
@@ -265,6 +271,23 @@ def _read_page(file_id, offset, approved, feedback):
     return {"tool": "read_instruction", "file_id": file_id, "result": result}
 
 
+def _compact_search(payload):
+    """Remove discovery metadata only, never original text, captions or review evidence."""
+    changed = False
+    for row in payload["tool_results"]:
+        if row["tool"] != "search_knowledge" or "result" not in row:
+            continue
+        result = row["result"]
+        candidates = result["candidates"]
+        if result.get("other_titles") or any("description" in item for item in candidates):
+            compact = {k: v for k, v in result.items() if k != "other_titles"}
+            compact["candidates"] = [{k: v for k, v in item.items() if k != "description"}
+                                     for item in candidates]
+            row["result"] = compact
+            changed = True
+    return changed
+
+
 def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=False):
     prior = flow.get("agent", {})
     shelf = copy.deepcopy(prior.get("paused_tasks", {}))
@@ -344,8 +367,30 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     feedback = context.get("agent_feedback", {})
     prefetch = getattr(knowledge, "prefetch_candidates", None)
     clarification = {} if force_new else flow
+    mail_pending = clarification.get("mail_setup_goal")
+    text = normalized_query(message)
+    mail_answer = bool(mail_pending and _MAIL_CLIENT.fullmatch(text))
+    if callable(prefetch) and _MAIL_SETUP.fullmatch(text) and (
+            force_new or not saved.get("card", {}).get("mail_client")):
+        question = ("Как вы хотите открывать почту — в браузере или в отдельной программе, например Outlook? "
+                    "Если не знаете, так и напишите.")
+        return Turn("AGENT_REPLY", [(question, None)], flow={
+            "mail_setup_goal": text, "query": text,
+            "agent": {"version": 1, "sources": [], "start_sequence": sequence,
+                      "memory": TaskMemory(goal=text, expected_reply=question).model_dump()},
+        })
+    if mail_pending and not clarification.get("mail_visual_hint") and (
+            is_unknown_answer(message) or text in {"я не разбираюсь в компьютерах", "не разбираюсь в компьютерах"}):
+        question = ("Когда вы открываете почту, сверху видна строка с адресом сайта? "
+                    "Если почту на этом компьютере ещё не открывали, напишите «впервые».")
+        updated = copy.deepcopy(flow)
+        updated["mail_visual_hint"] = True
+        updated["agent"]["memory"]["expected_reply"] = question
+        return Turn("AGENT_REPLY", [(question, None)], flow=updated)
     pending_device = bool(clarification.get("clarification_keys"))
     search_message = _problem_query(message, clarification) if pending_device else message
+    if mail_answer:
+        search_message = f"{mail_pending} {message}"
     if clarification.get("scanner_light_goal") and normalized_query(message) in {
             "не знаю", "не вижу", "не видно", "наклейки нет", "не могу найти"}:
         return Turn("REPLY", [("Название модели обычно рядом со штрихкодом на корпусе. "
@@ -422,7 +467,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             clarify.action = "AGENT_REPLY"
             return clarify
     has_active_task = memory["goal"] or memory["expected_reply"] or saved.get("sources") or flow.get("source")
-    if (relation == "current" and not restoring and not label_reply and not (pending_device and search_message != message)
+    if (relation == "current" and not restoring and not mail_answer and not label_reply and not (pending_device and search_message != message)
             and not continuing_steps and callable(classify) and has_active_task):
         try:
             relation = classify(message, memory, recent[-4:])
@@ -527,13 +572,29 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         if model_calls >= settings.talk_agent_max_calls:
             failure = "CallLimit"
             break
-        if len(json.dumps(payload, ensure_ascii=False)) > limit:
-            failure = "ContextBudget"
-            break
         try:
             payload["calls_remaining"] = settings.talk_agent_max_calls - model_calls
             model_calls += 1
-            action = AgentAction.model_validate(llm.agent_action(payload))
+            while True:
+                try:
+                    if len(json.dumps(payload, ensure_ascii=False)) > limit:
+                        raise ContextBudgetExceeded("ContextBudget")
+                    raw_action = llm.agent_action(payload)
+                    break
+                except ContextBudgetExceeded:
+                    # This exception is raised before HTTP dispatch. Each fallback removes
+                    # data permanently from this turn, without consuming another model call.
+                    if _compact_search(payload):
+                        event("talk.context_reduced", reason="search_metadata")
+                    elif model_calls == 1 and loaded:
+                        payload["tool_results"] = [r for r in payload["tool_results"]
+                                                   if r["tool"] != "read_instruction"]
+                        loaded.clear()
+                        ranges.clear()
+                        event("talk.context_reduced", reason="defer_prefetch")
+                    else:
+                        raise
+            action = AgentAction.model_validate(raw_action)
         except ContextBudgetExceeded:
             failure = "ContextBudget"
             break
