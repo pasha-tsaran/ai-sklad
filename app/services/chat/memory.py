@@ -96,12 +96,15 @@ def _reported_facts(incident, candidates=None):
 
 
 def _summary(session, incident, cutoff, budget):
+    if cutoff <= 0:
+        return []
     checkpoint = session.scalar(select(IncidentMemory).where(IncidentMemory.incident_id == incident.id))
     if checkpoint is None:
         checkpoint = IncidentMemory(incident_id=incident.id, through_sequence=0, summary=[])
         session.add(checkpoint)
     # Preserve the original user report plus the latest omitted user clarifications.
     # Re-query the bounded tail, not the complete transcript, on a large first load.
+    changed = cutoff > checkpoint.through_sequence
     snippets = list(checkpoint.summary)
     if cutoff > checkpoint.through_sequence:
         first = session.scalar(
@@ -135,8 +138,9 @@ def _summary(session, incident, cutoff, budget):
         while snippets[0]["content"] and _size(snippets) > budget:
             content = snippets[0]["content"]
             snippets[0]["content"] = _clip(content, max(0, len(content) - (_size(snippets) - budget)))
-    checkpoint.summary = snippets
-    checkpoint.updated_at = now()
+    if changed or checkpoint.summary != snippets:
+        checkpoint.summary = snippets
+        checkpoint.updated_at = now()
     return [row for row in snippets if row["sequence"] <= cutoff]
 
 

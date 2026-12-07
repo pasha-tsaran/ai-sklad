@@ -10,10 +10,12 @@ from pydantic import ValidationError
 from app.core.logging import event
 from app.services.chat.memory import _redact
 from app.services.chat.agent_memory import grounded_memory
+from app.services.chat.task_card import filter_memory, obsolete, returning, snapshot, topic, update_card
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
 from app.services.chat.talk_feedback import reorder_candidates, source_key
 from app.services.chat.task_state import starts_new_task
 from app.services.llm.support_agent import AgentAction, TaskMemory
+from app.services.llm.context_budget import ContextBudgetExceeded
 from app.services.nextcloud.interruption import is_resume_request
 from app.services.rag.query import normalized_query, source_compatible
 from app.services.rag.talk import KnowledgeUnavailable
@@ -264,6 +266,42 @@ def _read_page(file_id, offset, approved, feedback):
 
 
 def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=False):
+    prior = flow.get("agent", {})
+    shelf = copy.deepcopy(prior.get("paused_tasks", {}))
+    target = returning(message) if not force_new else None
+    restore = shelf.pop(target, None) if target and target != prior.get("topic") else None
+    recent = context.get("short_term", {}).get("messages", [])
+    sequence = max((row.get("sequence", 0) for row in recent), default=0) + 1
+    if restore:
+        flow = {"agent": {**restore, "version": 1, "sources": [], "start_sequence": sequence}}
+    turn = _run_agent(message, flow, context, llm, knowledge, settings, force_new=force_new,
+                      restoring=bool(restore), sequence=sequence)
+    agent = (turn.flow or {}).get("agent")
+    if not agent or turn.action not in {"AGENT_REPLY", "REPLY"}:
+        return turn
+    switched = restore or force_new or (agent.get("start_sequence") == sequence
+                                        and prior.get("start_sequence") != sequence)
+    if turn.action == "REPLY" and not switched:
+        return turn
+    if switched and not force_new and (old := snapshot(prior)):
+        shelf[old["topic"]] = old
+    base = restore or ({} if switched else prior)
+    key = base.get("topic") or topic(message) or topic(agent.get("memory", {}).get("goal", ""))
+    if key:
+        agent["topic"] = key
+        shelf.pop(key, None)
+    if shelf:
+        agent["paused_tasks"] = dict(list(shelf.items())[-3:])
+    card = update_card(base.get("card", {}), message, sequence)
+    if card:
+        agent["card"] = card
+        agent["memory"] = filter_memory(agent["memory"], card)
+        agent["fact_evidence"] = [row for row in agent.get("fact_evidence", [])
+                                  if not obsolete(row["quote"], card)]
+    return turn
+
+
+def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, restoring, sequence):
     from app.services.chat.talk_dialogue import (
         Turn, UNAVAILABLE, _printer_clarification, _problem_query, _scanner_clarification, _simple_social, _step_confirmed,
     )
@@ -274,10 +312,25 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                      "next_step": str(flow.get("instruction_plan", {}).get("cursor", flow.get("next_offset", ""))),
                      "expected_reply": "Продолжение или вопрос по текущему шагу" if flow.get("source") else ""}
     memory = TaskMemory.model_validate(saved.get("memory", legacy_memory)).model_dump()
-    memory, _ = grounded_memory(memory, message, context, saved.get("fact_evidence", []))
+    boundary = saved.get("start_sequence")
+    context = copy.deepcopy(context)
+    short = context.get("short_term", {})
+    if type(boundary) is int:
+        short["messages"] = [row for row in short.get("messages", []) if row.get("sequence", 0) >= boundary]
+    card = update_card(saved.get("card", {}), message, sequence)
+    if card:
+        for field in ("messages", "summary"):
+            if field in short:
+                short[field] = [row for row in short[field] if not obsolete(row.get("content", ""), card)]
+        context.pop("long_term", None)
+        if "incident" in context:
+            context["incident"] = {k: v for k, v in context["incident"].items()
+                                   if not isinstance(v, str) or not obsolete(v, card)}
+    memory, _ = grounded_memory(filter_memory(memory, card), message, context, saved.get("fact_evidence", []))
+    memory = filter_memory(memory, card)
     continuing_steps = bool(not force_new and saved.get("sources") and memory["next_step"] and is_resume_request(message))
     recent = context.get("short_term", {}).get("messages", [])
-    next_sequence = max((row.get("sequence", 0) for row in recent), default=0) + 1
+    next_sequence = sequence
     try:
         direct_reply = _approved_outlook_reply(message, knowledge, next_sequence)
         if direct_reply is None and not force_new:
@@ -369,7 +422,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             clarify.action = "AGENT_REPLY"
             return clarify
     has_active_task = memory["goal"] or memory["expected_reply"] or saved.get("sources") or flow.get("source")
-    if (relation == "current" and not label_reply and not (pending_device and search_message != message)
+    if (relation == "current" and not restoring and not label_reply and not (pending_device and search_message != message)
             and not continuing_steps and callable(classify) and has_active_task):
         try:
             relation = classify(message, memory, recent[-4:])
@@ -382,10 +435,11 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
                 relation = "new"
             else:
                 return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
-    if relation == "unclear" and initial_result is None:
+    if relation == "unclear":
         return Turn("REPLY", [("Это продолжение предыдущего вопроса или новая задача? Уточните, пожалуйста.", None)],
                     flow=copy.deepcopy(flow))
     if relation == "new":
+        card = update_card({}, message, sequence)
         boundary, recent = max(next_sequence, boundary or 0), []
         flow, saved, memory = {}, {}, TaskMemory().model_dump()
         # Persist the boundary even if knowledge is unavailable for the new task.
@@ -403,6 +457,12 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
     ) if key in flow} if not saved else {}
     agent_context = ({"short_term": {"messages": recent}} if type(boundary) is int else
                      {key: value for key, value in context.items() if key != "agent_feedback"})
+    if card:
+        agent_context["task_card"] = card
+    if type(boundary) is int and relation != "new" and not restoring:
+        snippets = [row for row in short.get("summary", []) if row.get("sequence", 0) >= boundary]
+        if snippets:
+            agent_context["short_term"]["summary"] = snippets
     payload = {"message": message, "context": agent_context, "memory": memory,
                "active_sources": saved.get("sources", []), "previous_progress": legacy,
                "tool_results": [initial_result] if initial_result else []}
@@ -455,6 +515,8 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
         event("talk.agent_review", call=model_calls)
         try:
             return reviewer(review_payload)
+        except ContextBudgetExceeded:
+            raise ValueError("ReplyReviewContextBudget") from None
         except ValueError:
             # Provider/JSON errors can include private input. Do not pass their body
             # to the next model request, even if it happens to look like an error code.
@@ -472,6 +534,9 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
             payload["calls_remaining"] = settings.talk_agent_max_calls - model_calls
             model_calls += 1
             action = AgentAction.model_validate(llm.agent_action(payload))
+        except ContextBudgetExceeded:
+            failure = "ContextBudget"
+            break
         except (ValidationError, ValueError):
             failure = "InvalidActionContract"
             payload["tool_results"].append({"error": "InvalidActionContract", "retry": "Return valid AgentAction JSON"})
@@ -592,7 +657,7 @@ def run_agent(message, flow, context, llm, knowledge, settings, *, force_new=Fal
     event("talk.agent_exhausted", calls=model_calls, error_code=failure, knowledge_failed=knowledge_failed,
           model_failed=model_failed, last_reply_error=last_reply_error)
     response = UNAVAILABLE if knowledge_failed and not model_failed else MODEL_UNAVAILABLE
-    if failure == "ReplyRepairLimit" or (failure == "CallLimit" and last_reply_error in {
+    if failure in {"ContextBudget", "ReplyReviewContextBudget", "ReplyRepairLimit"} or (failure == "CallLimit" and last_reply_error in {
         "ReplyReviewRejected", "QuoteNotInOriginal", "UnprovenReplyLiteral", "ReviewedTechnicalBlockNeedsReferences",
     }):
         response = REPLY_NOT_VERIFIED

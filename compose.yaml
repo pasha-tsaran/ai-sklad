@@ -1,5 +1,10 @@
 x-app: &app
   build: .
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
   environment: &environment
     DATABASE_URL: postgresql+psycopg://support:${POSTGRES_PASSWORD:-local-demo-db}@db:5432/support
     API_TOKEN: ${API_TOKEN:-local-demo-token}

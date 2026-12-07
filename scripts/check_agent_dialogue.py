@@ -38,8 +38,10 @@ def main():
                        result.blocks, result.block_sources or [None] * len(result.blocks), strict=True)]
         print(json.dumps({"user": message, "route": result.action, "blocks": blocks,
                           "memory": flow.get("agent", {}).get("memory"), "delivered": False}, ensure_ascii=False))
-        messages.append({"role": "user", "content": message})
-        messages.extend({"role": "assistant", "content": text} for text, _ in result.blocks if text)
+        messages.append({"role": "user", "content": message, "sequence": len(messages) + 1})
+        for text, _ in result.blocks:
+            if text:
+                messages.append({"role": "assistant", "content": text, "sequence": len(messages) + 1})
 
 
 if __name__ == "__main__":

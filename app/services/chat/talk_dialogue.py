@@ -2048,6 +2048,7 @@ def _text_turn(message, flow, context, previous_pending, llm, knowledge, setting
             "отмени все", "отменить все", "отмените все", "отмени текущий вопрос", "отмени текущую задачу"}):
         return Turn("AGENT_CANCELLED", [("Хорошо, остановился. Если понадобится помощь, напишите новый вопрос.", None)])
     explicit_new_task = starts_new_task(message)
+    previous_agent = flow.get("agent", {}) if explicit_new_task else {}
     if explicit_new_task and previous_pending == FORM_ACTION and not requests_support_form(message):
         return _continue_from_letter(message, {}, context, llm, knowledge, settings)
     if explicit_new_task:
@@ -2113,6 +2114,16 @@ def _text_turn(message, flow, context, previous_pending, llm, knowledge, setting
             if rating == "AGENT_NEGATIVE":
                 return Turn("REPLY", [("Понимаю. Если хотите передать вопрос сотруднику поддержки, "
                                        "напишите «позвать специалиста».", None)])
+        if previous_agent and not re.search(r"\b(?:забудь\w*|отмен\w*)\b", message, re.I):
+            # Preserve only the private task shelf across an explicit switch. Old
+            # sources and permissions must not enter the new request.
+            from app.services.chat.task_card import snapshot
+
+            shelf = dict(previous_agent.get("paused_tasks", {}))
+            if old := snapshot(previous_agent):
+                shelf[old["topic"]] = old
+            if shelf:
+                flow = {"agent": {"paused_tasks": shelf}}
         return run_agent(message, flow, context, llm, knowledge, settings)
     if flow.get("understanding_confirmation"):
         if intent == "HUMAN":

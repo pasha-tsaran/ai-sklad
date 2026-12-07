@@ -8,6 +8,7 @@ from langsmith import tracing_context
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed
 
 from app.core.logging import event
+from app.services.llm.context_budget import fit_request
 from app.schemas.contracts import (
     AnalysisResult, AnswerResult, DialogueResult, EscalationExtraction, FollowupResult, InstructionOfferReply, SummaryResult,
     SupportTaskUnderstanding, UnderstandingReply,
@@ -304,6 +305,9 @@ class OpenWebUILLM:
             body["params"] = {**body.get("params", {}), **shared_params}
             if "temperature" in shared_params:
                 body["temperature"] = shared_params["temperature"]
+        if talk_agent:
+            fit_request(body)
+            messages = body["messages"]
         started = perf_counter()
         timeout = max(self.settings.llm_timeout_seconds, 120) if thinking else self.settings.llm_timeout_seconds
         if timeout_cap is not None:
