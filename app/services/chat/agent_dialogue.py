@@ -39,14 +39,11 @@ def _question_problem(previous, draft, observation):
     if re.search(r"\b(?:как\w*|где|что|когда|кто|сколько|чем|насколько)\b.+?\bи "
                  r"(?:(?:в|на|при|с|из|у) )?(?:как\w*|где|что|когда|кто|сколько|чем)\b", text):
         return "multiple_questions"
-    if observation and previous:
-        def choices(value):
-            pairs = re.findall(r"\b(\w{3,}) (?:или|либо) (\w{3,})\b", normalized_query(value))
-            return {frozenset(re.sub(r"(?<=[а-я])(?:ом|ем|е|а|у|ы|и)$", "", word) for word in pair)
-                    for pair in pairs}
-
-        if choices(previous) & choices(draft):
-            return "same_choices"
+    if observation and previous and re.search(r"\b(?:или|либо)\b", text):
+        # A failed choice followed by a longer menu is still a choice. Change the
+        # way the user provides information, even when the options were reworded.
+        if re.search(r"\b(?:или|либо)\b", normalized_query(previous)):
+            return "repeated_choice_format"
     return None
 
 
@@ -592,12 +589,16 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
     pending_search = None
     isolated_calls = 0
-    if (local and not guided and relation == "unclear" and saved.get("clarifications")
+    # Short replies usually only supply a missing value. Keep the goal in their
+    # normal intake and reserve a separate model call for longer descriptions.
+    after_difficulty = relation == "current" and saved.get("plain_language") and len(text.split()) >= 4
+    if (local and not guided and (relation == "unclear" or after_difficulty) and saved.get("clarifications")
             and not saved.get("sources") and not continuing_steps):
         if _difficulty_only(message):
             relation = "current"
             event("talk.local_difficulty_followup")
-        elif direct_intent(message) is None and settings.talk_agent_max_calls >= 4:
+        elif (direct_intent(message) is None and not _simple_social(message)
+              and not _step_confirmed(message) and settings.talk_agent_max_calls >= 4):
             # Test whether the latest request makes sense on its own. Never carry over
             # an earlier source, answer, or model assumption into an independent search.
             isolated_calls = 1
@@ -609,7 +610,11 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                                 "allow_handoff": False},
                 }))
                 if probe.action == "search_knowledge" and probe.query.strip():
-                    relation, pending_search = "new", probe.query.strip()
+                    pending_search = probe.query.strip()
+                    # Keep conditions and exclusions for the current task. Only a
+                    # genuinely ambiguous boundary needs isolation from old facts.
+                    if relation == "unclear":
+                        relation = "new"
             except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
                 event("talk.local_standalone_failed")
             event("talk.local_standalone_check", ready=bool(pending_search))
@@ -936,13 +941,17 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                             and reasons == {"unsupported_content"} and not payload.get("extract_attempted")):
                         payload["extract_attempted"] = True
                         payload["reply_repair"]["select_lines"] = True
-                    if (local and not guided and reasons == {"already_answered"} and not searches
+                    rejected_offer = (reasons == {"premature_handoff"} and relation == "current"
+                                      and asked and not saved.get("sources") and not _difficulty_only(message)
+                                      and direct_intent(message) is None and not _simple_social(message)
+                                      and not _step_confirmed(message) and not needs_question)
+                    if (local and not guided and (reasons == {"already_answered"} or rejected_offer) and not searches
                             and relation != "unclear" and not agent_context.get("ask_observation")):
-                        pending_search = " ".join(dict.fromkeys(filter(None, [memory["goal"], message])))[:1000]
+                        pending_search = _redact(" ".join(dict.fromkeys(filter(None, [message, memory["goal"]]))))[:1000]
                         needs_question = False
                         payload.pop("clarify_only", None)
                         payload.pop("reply_repair", None)
-                        event("talk.local_search_after_confirmation")
+                        event("talk.local_search_after_handoff" if rejected_offer else "talk.local_search_after_confirmation")
                         continue
                     elif local and action.kind in {"clarification", "conversation"} and len(action.blocks) == 1:
                         needs_question = True

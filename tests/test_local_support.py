@@ -220,6 +220,42 @@ def test_incomplete_independent_probe_never_starts_search_or_delivers_unreviewed
     assert turn.flow["agent"]["memory"]["goal"] == "Не работает приложение"
 
 
+@pytest.mark.parametrize("goal,detail", [
+    ("Нужна почта", "Хочу выполнить первый вход в Outlook Classic на Windows 11"),
+    ("Нужна печать", "Хочу подключить сетевой принтер по адресу на компьютере"),
+])
+def test_current_task_after_confusion_checks_new_request_without_losing_user_facts(goal, detail):
+    first, _ = exercise(goal, [ask("Какую программу вы используете?"), OK])
+    second, _ = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "current"}, ask("Что написано в окне?"), OK], first.flow)
+    source = Sources()
+    history = [{"role": "user", "sequence": 1, "content": goal}]
+    turn, calls = exercise(detail, [
+        {"relation": "current"}, {"decision": "search_knowledge", "text": detail},
+        {"action": "reply", "kind": "clarification", "blocks": [{"text": "Какая надпись видна?"}]}, OK,
+    ], second.flow, history, source)
+    assert source.searches == [detail]
+    assert calls[1][0]["properties"]["decision"]["enum"] == ["search_knowledge", "clarification"]
+    assert calls[1][1]["context"]["short_term"]["messages"] == []
+    assert calls[2][1]["context"]["short_term"]["messages"] == history
+    assert calls[2][1]["context"]["plain_language"]
+    assert turn.flow["agent"]["memory"]["goal"] == goal
+
+
+def test_rejected_handoff_after_new_detail_can_reach_evidence_review():
+    first, _ = exercise("Нужно выбрать панель", [ask("Какую панель?"), OK])
+    source = Sources([approved()])
+    turn, calls = exercise("Панель Альфа", [
+        {"relation": "current"}, {"decision": "conversation", "text": "Позвать специалиста?"},
+        {"verdict": "premature_handoff"}, {"action": "read_instruction", "file_id": "doc1"},
+        {"action": "reply", "kind": "instruction", "blocks": [{"text": "1. Выберите панель Альфа."}]},
+        {"applicability": "confirmed", "user_quotes": ["Панель Альфа"],
+         "blocks": [{"index": 0, "verdict": "grounded"}]},
+    ], first.flow, knowledge=source)
+    assert source.searches == ["Панель Альфа Нужно выбрать панель"]
+    assert calls[-1][0]["title"] == "InstructionReview" and turn.agent_documents
+
+
 @pytest.mark.parametrize("bad", ["На каком устройстве и в какой программе проблема?",
                                  "Какая модель устройства и что не работает?"])
 def test_two_facts_under_one_question_mark_are_repaired(bad):
@@ -234,6 +270,15 @@ def test_repeating_a_pair_of_choices_after_confusion_requires_new_observation():
         {"relation": "unclear"}, ask("Вы говорите о компьютере или телефоне?"),
         ask("Что вы видите на экране?"), OK], first.flow)
     assert turn.blocks == [("Что вы видите на экране?", None)]
+
+
+def test_longer_menu_after_failed_choice_is_not_a_new_observation():
+    first, _ = exercise("Программа не открывается", [ask("Появляется ошибка или программа зависает?"), OK])
+    turn, calls = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "current"}, ask("Появляется пустое окно, сообщение об ошибке или ничего не меняется?"),
+        ask("Что написано вверху окна?"), OK], first.flow)
+    assert calls[2][1]["previous_error"] == "RephraseClarification"
+    assert turn.blocks == [("Что написано вверху окна?", None)]
 
 
 def test_new_subject_clears_difficulty_and_old_question():

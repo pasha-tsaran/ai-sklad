@@ -98,6 +98,8 @@ class Trace(logging.Handler):
             self.events.append("relation:" + fields["relation"])
         elif record.msg == "talk.local_standalone_check":
             self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
+        elif record.msg == "talk.local_search_after_handoff":
+            self.events.append("search_after_rejected_handoff")
         elif record.msg == "talk.local_question_rejected":
             self.events.append(fields["reason"])
         elif record.msg == "talk.local_question_reclassified":
