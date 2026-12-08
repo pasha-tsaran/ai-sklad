@@ -588,6 +588,7 @@ def build_catalog_entry(approved):
             "applications": excerpts([section for section in sections if _APPLICATION.search(section["text"])]),
             "conditions": excerpts([section for section in sections if _CONDITION.search(section["text"])]),
             "section_count": len(sections), "image_count": len(approved.illustrations), "version": PARSER_VERSION}
+    card.update(_search_fields(card["title"], document["content"], sections))
     captions = {number: image.caption for number, image in approved.illustrations.items()}
     return CatalogEntry(source, document["content"], card, tuple(sections),
                         build_evidence_registry(document["content"], captions))
@@ -600,16 +601,26 @@ def _tokens(value):
     return words
 
 
+def _search_fields(title, content, sections):
+    def excerpts(items):
+        return [{"section_id": s["id"], "text": s["text"][:240]} for s in items[:6]]
+
+    return {"lexical_version": 1, "term_counts": dict(Counter(_tokens(title + "\n" + title + "\n" + content))),
+            "headings": excerpts([s for s in sections if s.get("is_heading")]),
+            "requirements": excerpts([s for s in sections if s.get("kind") in {"WARNING", "PREREQUISITE"}])}
+
+
 def bm25_rank(query, entries, limit=None):
     """Rank the whole available catalogue with source-only lexical evidence."""
     query_terms = set(_tokens(query))
     if not query_terms or not entries:
         return []
-    frequencies = {key: Counter(_tokens(entry.card["title"] + "\n" + entry.card["title"] + "\n" + entry.content))
+    frequencies = {key: entry.card["term_counts"] if entry.card.get("lexical_version") == 1 else
+                   Counter(_tokens(entry.card["title"] + "\n" + entry.card["title"] + "\n" + entry.content))
                    for key, entry in entries.items()}
     lengths = {key: sum(terms.values()) for key, terms in frequencies.items()}
     average_length = sum(lengths.values()) / len(lengths) or 1
-    document_frequency = Counter(term for terms in frequencies.values() for term in terms if term in query_terms)
+    document_frequency = Counter(term for terms in frequencies.values() for term in query_terms if term in terms)
     scores = {}
     for key, terms in frequencies.items():
         score = 0.0
@@ -682,6 +693,31 @@ class KnowledgeCatalog:
             return {row.file_id: self._entry(row) for row in rows if self._matches(row, files)
                     and (remote_revision(files[row.file_id]) is None
                          or row.remote_revision == remote_revision(files[row.file_id]))}
+
+    def discovery_entries(self, files):
+        """Read only discovery fields. Older cards work before the first maintenance pass."""
+        k = KnowledgeIndex
+        with self.factory() as session:
+            rows = session.scalars(select(k).options(load_only(
+                k.file_id, k.filename, k.knowledge_id, k.source, k.card, k.remote_revision,
+            )).where(k.scope_hash == self.scope_hash, k.active.is_(True),
+                     k.parser_version == PARSER_VERSION, k.error_code.is_(None))).all()
+            return {r.file_id: CatalogEntry(r.source, "" if r.card.get("lexical_version") == 1 else r.content,
+                                            r.card, (), {}, r.remote_revision)
+                    for r in rows if self._matches(r, files)
+                    and remote_revision(files[r.file_id]) == r.remote_revision}
+
+    def _upgrade_cards(self, files):
+        # Upgrade the derived JSON only. No parser migration or image rewrite.
+        k = KnowledgeIndex
+        with self.factory() as session, session.begin():
+            rows = session.scalars(select(k).options(load_only(
+                k.file_id, k.filename, k.knowledge_id, k.card, k.content, k.sections, k.remote_revision,
+            )).where(k.scope_hash == self.scope_hash, k.active.is_(True), k.parser_version == PARSER_VERSION,
+                     k.error_code.is_(None), k.card["lexical_version"].as_integer().is_(None)).with_for_update())
+            for row in rows:
+                if self._matches(row, files) and remote_revision(files[row.file_id]) == row.remote_revision:
+                    row.card = {**row.card, **_search_fields(row.card["title"], row.content, row.sections)}
 
     def revision(self, files):
         entries = self.entries(files)
@@ -817,6 +853,7 @@ class KnowledgeCatalog:
                     self._mark_error(file_id, code)
             final_files = knowledge._files(active_client)
             self.reconcile(final_files)
+            self._upgrade_cards(final_files)
             entries = self._status(final_files)
             errors = {key: code for key, code in errors.items() if key in final_files}
         return {"status": "ready" if len(entries) == len(final_files) and not errors else "partial",

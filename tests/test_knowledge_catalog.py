@@ -194,6 +194,27 @@ def test_incremental_worker_rechecks_old_bytes_without_rewriting_images(catalogu
     assert catalog.sync(knowledge)["read_count"] == 0
 
 
+def test_search_cards_backfill_without_download_or_retokenizing_content(catalogue, monkeypatch):
+    catalog, knowledge, _, _, factory = catalogue
+    catalog.sync(knowledge)
+    with knowledge._client() as client:
+        files = knowledge._files(client)
+    with factory() as session, session.begin():
+        row = session.scalar(select(KnowledgeIndex))
+        row.card = {k: v for k, v in row.card.items() if k not in {"term_counts", "lexical_version"}}
+    query = "Первый вход"
+    assert bm25_rank(query, catalog.discovery_entries(files)) == [DOC]
+    assert catalog.sync(knowledge)["read_count"] == 0
+    current = catalog.discovery_entries(files)
+    assert not current[DOC].content and current[DOC].card["term_counts"]
+    assert catalog.discovery_entries({}) == {}
+    assert catalog.discovery_entries({DOC: {**files[DOC], "updated_at": 123}}) == {}
+    from app.services.rag import catalog as module
+    calls, original = [], module._tokens
+    monkeypatch.setattr(module, "_tokens", lambda text: calls.append(text) or original(text))
+    assert bm25_rank(query, current) == [DOC] and calls == [query]
+
+
 def test_sync_rechecks_optional_remote_revision_without_using_it_as_raw_sha(catalogue):
     catalog, knowledge, _, _, _ = catalogue
     original_files = knowledge._files

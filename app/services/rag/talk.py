@@ -358,7 +358,8 @@ def _discovery_excerpt(entry, terms):
     # Ranking already used the whole text. Send just enough context to help
     # distinguish the candidates; only a fresh read can support an answer.
     card = entry.card
-    excerpts = dict.fromkeys(part["text"] for field in ("purpose", "conditions", "equipment", "applications")
+    excerpts = dict.fromkeys(part["text"] for field in ("purpose", "conditions", "equipment", "applications",
+                                                        "headings", "requirements")
                              for part in card.get(field, []) if part.get("text"))
     best = max(excerpts, key=lambda text: len(terms & _terms(text)), default="")
     return {"excerpt": best[:320], "image_count": card.get("image_count", 0)}
@@ -634,7 +635,8 @@ class TalkKnowledge:
         try:
             with self._client() as client:
                 files = self._files(client)
-                entries = self.catalog.entries(files) if self.catalog is not None else {}
+                entries = (getattr(self.catalog, "discovery_entries", self.catalog.entries)(files)
+                           if self.catalog is not None else {})
                 searchable = {key: entries.get(key) or SimpleNamespace(
                     card={"title": item["filename"]}, content=item["filename"],
                 ) for key, item in files.items()}
