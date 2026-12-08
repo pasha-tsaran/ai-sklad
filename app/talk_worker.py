@@ -132,6 +132,7 @@ def run(settings, *, once=False):
                     try:
                         result = indexing.result()
                         event("talk.knowledge_index", complete=result.get("complete") is True,
+                              read_count=result.get("read_count"), source_count=result.get("source_count"),
                               ready=result.get("indexed_count", result.get("ready")), status=result.get("status"),
                               expired_retrievals=result.get("expired_retrievals"))
                     except Exception as exc:

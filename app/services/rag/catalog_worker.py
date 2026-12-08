@@ -7,7 +7,7 @@ from app.services.rag.talk import TalkKnowledge
 
 def maintain_knowledge(factory, settings):
     expired = expire_retrievals(factory)
-    return {**synchronize_knowledge(factory, settings, refresh=True), "expired_retrievals": expired}
+    return {**synchronize_knowledge(factory, settings), "expired_retrievals": expired}
 
 
 def synchronize_knowledge(factory, settings, *, refresh=False):

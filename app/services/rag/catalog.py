@@ -9,10 +9,12 @@ import re
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 from zipfile import ZipFile
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import load_only
 
 from app.models import KnowledgeIndex, KnowledgeIndexImage, now
 from app.services.rag.documents import Illustration
@@ -662,7 +664,9 @@ class KnowledgeCatalog:
     def reconcile(self, files):
         changed = 0
         with self.factory() as session, session.begin():
-            rows = session.scalars(select(KnowledgeIndex).where(KnowledgeIndex.scope_hash == self.scope_hash)).all()
+            rows = session.scalars(select(KnowledgeIndex).options(
+                load_only(KnowledgeIndex.file_id, KnowledgeIndex.filename, KnowledgeIndex.knowledge_id,
+                          KnowledgeIndex.active)).where(KnowledgeIndex.scope_hash == self.scope_hash)).all()
             for row in rows:
                 if row.active and not self._matches(row, files):
                     row.active = False
@@ -761,19 +765,47 @@ class KnowledgeCatalog:
             if row is not None:
                 row.error_code, row.checked_at = code, now()
 
+    def _status(self, files):
+        k = KnowledgeIndex
+        with self.factory() as session:
+            rows = session.execute(select(k.file_id, k.filename, k.knowledge_id, k.remote_revision,
+                                          k.checked_at, k.source).where(
+                k.scope_hash == self.scope_hash, k.active.is_(True), k.parser_version == PARSER_VERSION,
+                k.error_code.is_(None)))
+            return {row.file_id: row for row in rows if self._matches(row, files)
+                    and remote_revision(files[row.file_id]) == row.remote_revision}
+
     def sync(self, knowledge, client=None, files=None, *, refresh=False):
         """Index new or changed sources using the existing bounded original reader."""
         errors, reads = {}, 0
         with nullcontext(client) if client is not None else knowledge._client() as active_client:
             current = knowledge._files(active_client) if files is None else files
             self.reconcile(current)
-            known = self.entries(current)
+            known = self._status(current)
             for file_id, item in current.items():
                 if not refresh and file_id in known:
-                    continue
+                    checked = known[file_id].checked_at
+                    if checked.tzinfo is None:
+                        checked = checked.replace(tzinfo=timezone.utc)
+                    reliable = any(item.get(k) for k in ("hash", "updated_at", "etag"))
+                    interval = timedelta(hours=24) if reliable else timedelta(minutes=30)
+                    if timedelta(0) <= now() - checked < interval:
+                        continue
                 try:
                     approved = knowledge._read(active_client, file_id, current)
-                    self.store(approved, remote_revision=remote_revision(item))
+                    if getattr(knowledge, "catalog", None) is self:
+                        # _read has verified the existing snapshot or stored a new one.
+                        # Never rewrite unchanged images or bless a concurrent replacement.
+                        k = KnowledgeIndex
+                        with self.factory() as session, session.begin():
+                            session.execute(update(k).where(
+                                k.scope_hash == self.scope_hash, k.file_id == file_id,
+                                k.knowledge_id == item["knowledge_id"], k.filename == item["filename"],
+                                k.source_sha256 == approved.document["source"]["sha256"],
+                                k.active.is_(True), k.parser_version == PARSER_VERSION, k.error_code.is_(None),
+                            ).values(checked_at=now(), remote_revision=remote_revision(item)))
+                    else:
+                        self.store(approved, remote_revision=remote_revision(item))
                     reads += 1
                 except Exception as error:
                     from app.services.rag.talk import KnowledgeUnavailable
@@ -785,9 +817,10 @@ class KnowledgeCatalog:
                     self._mark_error(file_id, code)
             final_files = knowledge._files(active_client)
             self.reconcile(final_files)
-            entries = self.entries(final_files)
+            entries = self._status(final_files)
             errors = {key: code for key, code in errors.items() if key in final_files}
         return {"status": "ready" if len(entries) == len(final_files) and not errors else "partial",
                 "source_count": len(final_files), "indexed_count": len(entries), "read_count": reads,
                 "complete": len(entries) == len(final_files) and not errors, "errors": errors,
-                "revision": self.revision(final_files)}
+                "revision": _digest({"version": PARSER_VERSION, "scope": self.scope_hash,
+                                     "sources": {key: entry.source for key, entry in sorted(entries.items())}})}

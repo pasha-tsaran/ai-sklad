@@ -7,6 +7,7 @@ import io
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from zipfile import ZipFile
 
 import httpx
@@ -168,6 +169,29 @@ def test_sync_discovers_new_sources_skips_unchanged_and_periodically_refreshes_c
     empty = catalog.sync(knowledge)
     assert empty["complete"] and empty["source_count"] == empty["indexed_count"] == 0
     assert catalog.entries({}) == {}
+
+
+def test_incremental_worker_rechecks_old_bytes_without_rewriting_images(catalogue, monkeypatch):
+    catalog, knowledge, state, _, factory = catalogue
+    knowledge.set_catalog(catalog)
+    stores = []
+    store = catalog.store
+
+    def record(*args, **kwargs):
+        stores.append(True)
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(catalog, "store", record)
+    assert catalog.sync(knowledge)["read_count"] == 1
+    assert catalog.sync(knowledge)["read_count"] == 0
+    assert catalog.sync(knowledge, refresh=True)["read_count"] == 1
+    assert len(stores) == 1
+    with factory() as session, session.begin():
+        session.scalar(select(KnowledgeIndex)).checked_at -= timedelta(days=2)
+    state["data"] = instruction(["Изменённое содержание после контрольной проверки."])
+    assert catalog.sync(knowledge)["read_count"] == 1
+    assert len(stores) == 2
+    assert catalog.sync(knowledge)["read_count"] == 0
 
 
 def test_sync_rechecks_optional_remote_revision_without_using_it_as_raw_sha(catalogue):
