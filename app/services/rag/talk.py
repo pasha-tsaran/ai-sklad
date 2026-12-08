@@ -499,7 +499,7 @@ class TalkKnowledge:
                         raise KnowledgeUnavailable("KnowledgeFileTooLarge")
         return bytes(data)
 
-    def _read(self, client, file_id, files):
+    def _verified_bytes(self, client, file_id, files):
         item = files.get(file_id)
         if item is None:
             raise KnowledgeUnavailable("SourceNotInApprovedKnowledge")
@@ -515,8 +515,17 @@ class TalkKnowledge:
         current = self._files(client).get(file_id)
         if not current or (current["filename"], current["knowledge_id"]) != (filename, item["knowledge_id"]):
             raise KnowledgeUnavailable("SourceMembershipChanged")
+        return original
+
+    def _read(self, client, file_id, files, *, defer_images=False):
+        original = self._verified_bytes(client, file_id, files)
+        item = files[file_id]
+        filename = item["filename"]
+        extracted_pdf = filename.casefold().endswith(".pdf")
+        if extracted_pdf:
+            content = original.decode()
         if self.catalog is not None:
-            cached = self.catalog.load_verified(file_id, original, files)
+            cached = self.catalog.load_verified(file_id, original, files, **({"defer_images": True} if defer_images else {}))
             if cached is not None:
                 return cached
         pictures = []
@@ -571,12 +580,15 @@ class TalkKnowledge:
             self.catalog.store(approved, remote_revision=remote_revision(item))
         return approved
 
-    def read(self, file_id):
+    def read_for_agent(self, file_id):
+        return self.read(file_id, defer_images=True)
+
+    def read(self, file_id, *, defer_images=False):
         if not _uuid(file_id):
             raise KnowledgeUnavailable("InvalidSourceId")
         try:
             with self._client() as client:
-                return self._read(client, file_id, self._files(client))
+                return self._read(client, file_id, self._files(client), defer_images=defer_images)
         except KnowledgeUnavailable as error:
             report_failure(error)
             raise
@@ -2381,12 +2393,17 @@ class TalkKnowledge:
         return None
 
     def is_current(self, source):
-        if not isinstance(source, dict):
+        if not isinstance(source, dict) or not _uuid(source.get("file_id")):
             return False
         try:
-            current = self.read(source.get("file_id"))
-            return current.document["source"] == source
-        except KnowledgeUnavailable:
+            file_id = source["file_id"]
+            with self._client() as client:
+                files = self._files(client)
+                original = self._verified_bytes(client, file_id, files)
+                item = files[file_id]
+                return source == {"file_id": file_id, "filename": item["filename"],
+                                  "knowledge_id": item["knowledge_id"], "sha256": hashlib.sha256(original).hexdigest()}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return False
 
     def check(self, query="Сканер штрихкодов: настройка громкости и подсветки"):

@@ -183,6 +183,7 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
             knowledge = _TimedProxy(TalkKnowledge(settings, catalog=KnowledgeCatalog(settings, factory)), meta,
                                     {"workplace_hints": "hints", "search_candidates": "search",
                                      "quick_candidates": "discovery",
+                                     "read_for_agent": "read",
                                      "read": "read", "is_current": "verify"})
             model = _TimedProxy(OpenWebUILLM(settings), meta, {"classify_task_relation": "route",
                                 "agent_action": "model", "review_agent_reply": "review"})

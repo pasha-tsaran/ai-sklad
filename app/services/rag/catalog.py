@@ -656,6 +656,29 @@ def remote_revision(item):
     return _digest(fields) if fields else None
 
 
+@dataclass(frozen=True)
+class DeferredPicture:
+    """Only the agent's verified cache path can create this handle."""
+    filename: str
+    caption: str
+    content_type: str
+    image_id: str
+    sha256: str
+    source_hash: str
+    catalog: object
+
+    def materialize(self):
+        k, i = KnowledgeIndex, KnowledgeIndexImage
+        with self.catalog.factory() as session:
+            data = session.scalar(select(i.data).join(k, i.index_id == k.id).where(
+                i.id == self.image_id, i.sha256 == self.sha256, k.scope_hash == self.catalog.scope_hash,
+                k.active.is_(True), k.error_code.is_(None), k.parser_version == PARSER_VERSION,
+                k.source_sha256 == self.source_hash))
+        if data is None or hashlib.sha256(data).hexdigest() != self.sha256:
+            raise ValueError("InstructionChangedBeforeReply")
+        return Illustration(self.filename, self.caption, self.content_type, data)
+
+
 class KnowledgeCatalog:
     def __init__(self, settings, factory):
         self.settings, self.factory = settings, factory
@@ -724,19 +747,23 @@ class KnowledgeCatalog:
         return _digest({"version": PARSER_VERSION, "scope": self.scope_hash,
                         "sources": {key: entry.source for key, entry in sorted(entries.items())}})
 
-    def load_verified(self, file_id, original, files):
+    def load_verified(self, file_id, original, files, *, defer_images=False):
         """Only current original bytes can authorize reuse of a parsed snapshot."""
         if not isinstance(original, bytes):
             raise ValueError("OriginalBytesRequired")
         digest = hashlib.sha256(original).hexdigest()
         # One SQL snapshot prevents combining an old card with replacement photos.
         with self.factory() as session:
-            rows = session.execute(select(KnowledgeIndex, KnowledgeIndexImage).outerjoin(
+            statement = select(KnowledgeIndex, KnowledgeIndexImage).outerjoin(
                 KnowledgeIndexImage, KnowledgeIndexImage.index_id == KnowledgeIndex.id,
             ).where(KnowledgeIndex.scope_hash == self.scope_hash, KnowledgeIndex.file_id == file_id,
                     KnowledgeIndex.active.is_(True), KnowledgeIndex.parser_version == PARSER_VERSION,
                     KnowledgeIndex.error_code.is_(None),
-                    KnowledgeIndex.source_sha256 == digest).order_by(KnowledgeIndexImage.number)).all()
+                    KnowledgeIndex.source_sha256 == digest).order_by(KnowledgeIndexImage.number)
+            if defer_images:
+                i = KnowledgeIndexImage
+                statement = statement.options(load_only(i.number, i.filename, i.caption, i.content_type, i.sha256))
+            rows = session.execute(statement).all()
             if not rows or not self._matches(rows[0][0], files):
                 return None
             row = rows[0][0]
@@ -746,6 +773,10 @@ class KnowledgeCatalog:
             images = {}
             for _, image in rows:
                 if image is not None:
+                    if defer_images:
+                        images[image.number] = DeferredPicture(image.filename, image.caption, image.content_type,
+                                                               image.id, image.sha256, digest, self)
+                        continue
                     if hashlib.sha256(image.data).hexdigest() != image.sha256:
                         return None
                     images[image.number] = Illustration(image.filename, image.caption, image.content_type, image.data)

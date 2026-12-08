@@ -429,6 +429,10 @@ class SuccessfulTalkKnowledge:
                 covered_goals=tuple(goal for part in parts for goal in part.goals), plan=remapped)
         return next(iter(verified.values())) if len(verified) == 1 else None
 
+    @property
+    def read_for_agent(self):
+        return getattr(self.delegate, "read_for_agent", None)
+
     def read(self, file_id):
         return self.delegate.read(file_id)
 

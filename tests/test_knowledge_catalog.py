@@ -215,6 +215,25 @@ def test_search_cards_backfill_without_download_or_retokenizing_content(catalogu
     assert bm25_rank(query, current) == [DOC] and calls == [query]
 
 
+def test_agent_images_are_loaded_only_when_selected_and_revalidated(catalogue, monkeypatch):
+    catalog, knowledge, _, original, factory = catalogue
+    knowledge.set_catalog(catalog)
+    catalog.sync(knowledge)
+    doc = knowledge.read_for_agent(DOC)
+    handle = doc.illustrations[1]
+    assert not hasattr(handle, "data")
+    assert handle.materialize() == original.illustrations[1]
+    monkeypatch.setattr(catalog, "load_verified", lambda *_: pytest.fail("verification loaded media"))
+    assert knowledge.is_current(doc.document["source"])
+    with factory() as session, session.begin():
+        session.scalar(select(KnowledgeIndexImage)).data = b"changed"
+    with pytest.raises(ValueError, match="InstructionChanged"):
+        handle.materialize()
+    catalog.reconcile({})
+    with pytest.raises(ValueError, match="InstructionChanged"):
+        handle.materialize()
+
+
 def test_quick_cards_are_scoped_and_never_download_originals(catalogue, monkeypatch):
     catalog, knowledge, state, _, _ = catalogue
     knowledge.set_catalog(catalog)

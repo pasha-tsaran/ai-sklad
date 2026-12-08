@@ -2875,6 +2875,7 @@ def process_one(factory, settings, llm, knowledge=None, *, account_id=None):
         timed_knowledge = _TimedProxy(cached_knowledge, metadata,
                                       {"workplace_hints": "workplace_hints",
                                        "quick_candidates": "discovery",
+                                       "read_for_agent": "read",
                                        "search": "search", "search_with_llm": "search", "search_candidates": "search",
                                        "prefetch_candidates": "search",
                                        "read": "read", "is_current": "verify"})

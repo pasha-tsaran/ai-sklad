@@ -831,7 +831,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if action.file_id not in allowed:
                     raise ValueError("SearchBeforeReadingUnknownSource")
                 if action.file_id not in loaded:
-                    loaded[action.file_id] = knowledge.read(action.file_id)
+                    reader = getattr(knowledge, "read_for_agent", None) if adaptive else None
+                    loaded[action.file_id] = (reader or knowledge.read)(action.file_id)
                 approved = loaded[action.file_id]
                 expected = ranges.get(action.file_id, 0)
                 if expected == len(approved.document["content"]) and expected:
@@ -1059,6 +1060,10 @@ def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None,
         question = check_reply(action, used, review_context or {"message": message}, reviewer, review_context_limit)
         if question and action.kind == "conversation":
             action.kind = "clarification"
+    from app.services.rag.catalog import DeferredPicture
+
+    blocks = [(text, image.materialize() if isinstance(image, DeferredPicture) else image)
+              for text, image in blocks]
     for approved in used.values():
         if not knowledge.is_current(approved.document["source"]):
             raise KnowledgeUnavailable("InstructionChangedBeforeReply")
