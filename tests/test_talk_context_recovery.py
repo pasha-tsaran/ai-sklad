@@ -136,8 +136,8 @@ def test_rejected_procedure_switches_to_question_only_grammar():
             result = {"blocks": [{"index": 0, "verdict": "grounded"}],
                       "applicability": "unclear", "user_quotes": []}
         elif len(calls) == 5:
-            assert wire["clarify_only"] and "tool_results" not in wire
-            assert "search_knowledge" not in schema["properties"]["decision"]["enum"]
+            assert not wire["clarify_only"] and "tool_results" not in wire
+            assert "search_knowledge" in schema["properties"]["decision"]["enum"]
             result = {"decision": "clarification", "text": "Где хотите открывать письма?"}
         else:
             assert "documents" not in wire

@@ -2107,6 +2107,12 @@ def _text_turn(message, flow, context, previous_pending, llm, knowledge, setting
                     turn.agent_previous_feedback = flow["source"], rating
                 turn.agent_question = question
                 return turn
+            if (rating == "AGENT_NEGATIVE" and settings.talk_prompt_mode == "local"
+                    and not settings.talk_guided and flow.get("agent")):
+                turn = run_agent(message, flow, context, llm, knowledge, settings)
+                if can_rate:
+                    turn.agent_previous_feedback = flow["source"], rating
+                return turn
             if rating and can_rate:
                 responses = {"AGENT_RESOLVED": "Хорошо, что получилось!",
                              "AGENT_RATED": "Спасибо, учту.",

@@ -37,6 +37,12 @@ def ask(text):
 OK = {"verdict": "neutral_question"}
 
 
+def test_identical_rejected_draft_stops_without_delivery():
+    turn, calls = exercise("Нет доступа", [ask("Сообщите код?"), {"verdict": "unsafe_request"}] * 2)
+    assert turn.action == "REPLY" and len(calls) == 4
+    assert "Сообщите код" not in str(turn.blocks)
+
+
 def test_reviewed_question_labelled_social_enters_diagnosis():
     goal = "Не открывается программа"
     text = "Я могу помочь. О какой программе идёт речь?"
@@ -47,7 +53,7 @@ def test_reviewed_question_labelled_social_enters_diagnosis():
     assert len(agent["clarifications"]) == 1
     next_turn, calls = exercise("Я не разбираюсь в компьютерах", [
         {"relation": "current"}, ask("Что видно на экране?"), OK], turn.flow)
-    assert calls[1][1]["context"]["ask_observation"]
+    assert calls[1][1]["context"]["stalled_turns"] == 1
     assert len(next_turn.flow["agent"]["clarifications"]) == 2
 
 
@@ -131,36 +137,36 @@ def test_novice_receives_an_observable_question_and_keeps_goal(goal, unknown):
     first, _ = exercise(goal, [ask("Как называется программа?"), OK])
     second, calls = exercise(unknown, [{"relation": "current"}, ask("Что написано сверху в окне?"), OK],
                              first.flow)
-    assert calls[1][0]["properties"]["decision"]["enum"] == ["clarification"]
+    assert "search_knowledge" in calls[1][0]["properties"]["decision"]["enum"]
     assert calls[1][1]["context"]["plain_language"]
-    assert calls[2][1]["previous_question"] == "Как называется программа?"
+    assert calls[1][1]["context"]["previous_question"] == "Как называется программа?"
     assert second.flow["agent"]["memory"]["goal"] == goal
     assert second.flow["agent"]["plain_language"]
     assert second.agent_kind == "clarification"
 
 
-@pytest.mark.parametrize("verdict", ["same_question", "too_complex", "premature_handoff", "foreign_assumption"])
+@pytest.mark.parametrize("verdict", ["wrong_context", "premature_handoff"])
 def test_review_forces_a_different_question(verdict):
     first = {"decision": "conversation", "text": "Передать специалисту?"} if verdict == "premature_handoff" else ask("Какая версия?")
     turn, calls = exercise("Приложение зависает", [first, {"verdict": verdict}, ask("Что видно на экране?"), OK])
     assert turn.blocks == [("Что видно на экране?", None)]
     assert calls[2][1]["review_feedback"][0]["reason"] == verdict
-    assert calls[2][0]["properties"]["decision"]["enum"] == ["clarification"]
+    assert "search_knowledge" in calls[2][0]["properties"]["decision"]["enum"]
 
 
-def test_known_condition_routes_to_search_and_validates_exact_step():
+def test_model_chooses_search_and_validates_exact_step():
     doc = approved()
     step = "1. Выберите панель Альфа."
     source = Sources([doc])
     turn, calls = exercise("Выбрать панель Альфа", [
-        ask("Вы хотите выбрать панель Альфа?"), {"verdict": "already_answered"},
+        {"decision": "search_knowledge", "text": "Выбрать панель Альфа"},
         {"action": "read_instruction", "file_id": "doc1"},
         {"action": "reply", "kind": "instruction", "blocks": [{"text": step}]},
         {"applicability": "confirmed", "user_quotes": ["Выбрать панель Альфа"],
          "blocks": [{"index": 0, "verdict": "grounded"}]},
     ], knowledge=source)
     assert source.searches == ["Выбрать панель Альфа"]
-    assert len(calls) == 5 and turn.agent_documents
+    assert len(calls) == 4 and turn.agent_documents
     assert calls[-1][1]["proposed"]["blocks"][0]["references"][0]["quote"] == step
 
 
@@ -207,7 +213,7 @@ def test_unclear_after_difficulty_can_solve_a_complete_request_in_isolation():
     assert third.agent_kind == "instruction" and third.agent_documents
     assert source.searches == ["Выбрать панель Альфа"]
     assert calls[1][1]["memory"]["goal"] == ""
-    assert calls[1][1]["context"]["short_term"]["messages"] == []
+    assert not calls[1][1]["context"].get("short_term")
     assert "Старая тема" not in json.dumps(calls[1:], ensure_ascii=False)
 
 
@@ -237,8 +243,8 @@ def test_current_task_after_confusion_checks_new_request_without_losing_user_fac
         {"action": "reply", "kind": "clarification", "blocks": [{"text": "Какая надпись видна?"}]}, OK,
     ], second.flow, history, source)
     assert source.searches == [detail]
-    assert calls[1][0]["properties"]["decision"]["enum"] == ["search_knowledge", "clarification"]
-    assert calls[1][1]["context"]["short_term"]["messages"] == []
+    assert "search_knowledge" in calls[1][0]["properties"]["decision"]["enum"]
+    assert calls[1][1]["context"]["short_term"]["messages"] == history
     assert calls[2][1]["context"]["short_term"]["messages"] == history
     assert calls[2][1]["context"]["plain_language"]
     assert turn.flow["agent"]["memory"]["goal"] == goal
@@ -249,41 +255,44 @@ def test_rejected_handoff_after_new_detail_can_reach_evidence_review():
     source = Sources([approved()])
     turn, calls = exercise("Панель Альфа", [
         {"relation": "current"}, {"decision": "conversation", "text": "Позвать специалиста?"},
-        {"verdict": "premature_handoff"}, {"action": "read_instruction", "file_id": "doc1"},
+        {"verdict": "premature_handoff"}, {"decision": "search_knowledge", "text": "панель Альфа"},
+        {"action": "read_instruction", "file_id": "doc1"},
         {"action": "reply", "kind": "instruction", "blocks": [{"text": "1. Выберите панель Альфа."}]},
         {"applicability": "confirmed", "user_quotes": ["Панель Альфа"],
          "blocks": [{"index": 0, "verdict": "grounded"}]},
     ], first.flow, knowledge=source)
-    assert source.searches == ["Панель Альфа Нужно выбрать панель"]
+    assert source.searches == ["панель Альфа"]
     assert calls[-1][0]["title"] == "InstructionReview" and turn.agent_documents
 
 
-@pytest.mark.parametrize("bad", ["На каком устройстве и в какой программе проблема?",
-                                 "Какая модель устройства и что не работает?"])
-def test_two_facts_under_one_question_mark_are_repaired(bad):
-    turn, calls = exercise("Не работает устройство", [ask(bad), ask("Что видно на экране?"), OK])
-    assert calls[1][1]["rejected_text"] == bad
-    assert turn.blocks == [("Что видно на экране?", None)]
-
-
-def test_repeating_a_pair_of_choices_after_confusion_requires_new_observation():
+def test_model_can_clarify_again_by_a_different_method():
     first, _ = exercise("Не открывается программа", [ask("У вас компьютер или телефон?"), OK])
     turn, calls = exercise("Я не разбираюсь в компьютерах", [
-        {"relation": "unclear"}, ask("Вы говорите о компьютере или телефоне?"),
-        {"verdict": "same_question"},
-        ask("Что вы видите на экране?"), OK], first.flow)
-    assert calls[2][1]["previous_question"] == "У вас компьютер или телефон?"
-    assert turn.blocks == [("Что вы видите на экране?", None)]
+        {"relation": "current"}, ask("Вы держите устройство в руках? Или оно стоит на столе?"), OK], first.flow)
+    assert calls[1][1]["context"]["previous_question"] == "У вас компьютер или телефон?"
+    assert turn.agent_kind == "clarification"
 
 
-def test_longer_menu_after_failed_choice_is_not_a_new_observation():
-    first, _ = exercise("Программа не открывается", [ask("Появляется ошибка или программа зависает?"), OK])
-    turn, calls = exercise("Я не разбираюсь в компьютерах", [
-        {"relation": "current"}, ask("Появляется пустое окно, сообщение об ошибке или ничего не меняется?"),
-        {"verdict": "same_question"},
-        ask("Что написано вверху окна?"), OK], first.flow)
-    assert calls[3][1]["review_feedback"][0]["reason"] == "same_question"
-    assert turn.blocks == [("Что написано вверху окна?", None)]
+def test_fourth_question_with_progress_and_bounded_history():
+    turn, _ = exercise("Пропадает звук", [ask("Когда это происходит?"), OK])
+    for n in range(8):
+        turn, calls = exercise(f"Уточнение номер {n}", [{"relation": "current"}, ask(f"Виден признак {n}?"), OK],
+                               turn.flow)
+        assert turn.agent_kind == "clarification"
+        assert not calls[1][1]["context"]["pause_questions"]
+    assert len(turn.flow["agent"]["clarifications"]) == len(turn.flow["agent"]["reply_keys"]) == 6
+
+
+def test_repeated_uncertainty_stops_questions_but_new_facts_resume_them():
+    turn, _ = exercise("Пропадает звук", [ask("Где пропал звук?"), OK])
+    for question in ("Что вы слышите?", "Когда это началось?"):
+        turn, _ = exercise("Не знаю", [{"relation": "current"}, ask(question), OK], turn.flow)
+    turn, calls = exercise("Не знаю", [{"relation": "current"},
+        {"decision": "conversation", "text": "Позвать специалиста?"}, {"verdict": "social"}], turn.flow)
+    choices = calls[1][0]["properties"]["decision"]["enum"]
+    assert "clarification" not in choices and "search_knowledge" in choices
+    turn, calls = exercise("Только в наушниках", [{"relation": "current"}, ask("Где они подключены?"), OK], turn.flow)
+    assert turn.agent_kind == "clarification" and calls[1][1]["context"]["stalled_turns"] == 0
 
 
 @pytest.mark.parametrize("goal,previous,current", [
@@ -295,7 +304,7 @@ def test_new_fact_with_choice_reaches_review_after_confusion(goal, previous, cur
     turn, calls = exercise("Я не разбираюсь в компьютерах", [
         {"relation": "current"}, ask(current), OK], first.flow)
     assert calls[2][0]["title"] == "DialogueReview"
-    assert calls[2][1]["draft"] == current and calls[2][1]["previous_question"] == previous
+    assert calls[2][1]["draft"] == current and calls[1][1]["context"]["previous_question"] == previous
     assert turn.agent_kind == "clarification" and turn.blocks == [(current, None)]
     assert turn.flow["agent"]["plain_language"] and turn.flow["agent"]["memory"]["goal"] == goal
 
@@ -376,5 +385,7 @@ def test_custom_quality_run_uses_local_and_checks_meaning(monkeypatch, capsys, v
     assert "значок" not in output
     row, total = [json.loads(line) for line in output.splitlines()]
     assert row["quality"] == ("judge_error" if verdict == "invalid" else verdict)
+    assert row["calls"]["model"] == row["calls"]["review"] == 1
+    assert row["timings_ms"]["model"] >= 0
     assert total["mode"] == "local" and total["messages_sent"] == 0
     assert total["dialogues_passed"] == 1 - code

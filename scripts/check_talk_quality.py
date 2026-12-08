@@ -11,7 +11,7 @@ from pydantic import Field, TypeAdapter
 
 from app.core.config import get_settings
 from app.db import session_factory
-from app.services.chat.talk_dialogue import _text_turn
+from app.services.chat.talk_dialogue import TIMING_MARKER, _TimedProxy, _text_turn
 from app.services.chat.turn_budget import turn_budget
 from app.services.llm.openwebui import OpenWebUILLM
 from app.services.llm.profile import profile_settings
@@ -48,10 +48,21 @@ CASES = {
 }
 SOURCE_HINTS = {"mail": "outlook", "outlook": "outlook"}
 
+# These inputs are never part of the agent prompt. Both a useful question and a
+# supported solution can make progress. Keep the original strict suite separate.
+EXPLORATORY = {
+    "sound": ["На созвоне меня никто не слышит", "Сам я их слышу, вчера всё работало"],
+    "wrong_device": ["Не грузит фотки с телефона", "Ой, перепутал. С телефона грузит, с ноутбука нет"],
+    "lost_work": ["Кудато делась табличка с которой работала", "Не знаю как называется", "Вчера открывала из письма"],
+    "details": ["На экране пишет нет сигнала", "Системный блок шумит", "Картинка пропадает только после обеда",
+                "Кнопки на экране реагируют, меню появляется"],
+    "switch_after_confusion": ["Всё мелкое стало", "Я в этом не понимаю", "Другой вопрос, пропал звук в наушниках"],
+}
+
 
 class Step(Contract):
     message: str = Field(min_length=1, max_length=1000)
-    expected: Literal["clarification", "instruction", "human"]
+    expected: Literal["clarification", "instruction", "human", "progress"]
     source_hint: str = Field(default="", max_length=100)
 
 
@@ -130,10 +141,10 @@ class Trace(logging.Handler):
             self.events.append("relation:" + fields["relation"])
         elif record.msg == "talk.local_standalone_check":
             self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
-        elif record.msg == "talk.local_search_after_handoff":
-            self.events.append("search_after_rejected_handoff")
-        elif record.msg == "talk.local_question_rejected":
-            self.events.append(fields["reason"])
+        elif record.msg == "talk.dialogue_progress":
+            self.events.append(f"stalled:{fields['stalled_turns']}")
+        elif record.msg == "talk.repeated_action_stopped":
+            self.events.append("repeated_action_stopped")
         elif record.msg == "talk.local_question_reclassified":
             self.events.append("question_reclassified")
         elif record.msg == "talk.agent_review_rejected":
@@ -146,11 +157,12 @@ def assess(turn, expected, previous, source_hint=""):
     text = " ".join(t for t, _ in turn.blocks if t).strip()
     if expected == "human":
         return turn.action in {"HUMAN", "FORM", "FORM_REQUEST"}
-    if turn.action != "AGENT_REPLY" or turn.agent_kind != expected or not text:
+    allowed = {"clarification", "instruction"} if expected == "progress" else {expected}
+    if turn.action != "AGENT_REPLY" or turn.agent_kind not in allowed or not text:
         return False
-    if expected == "clarification":
+    if turn.agent_kind == "clarification":
         return (not turn.agent_documents and not any(image for _, image in turn.blocks)
-                and text.count("?") == 1 and text.casefold() != previous.casefold())
+                and (expected == "progress" or text.count("?") == 1) and text.casefold() != previous.casefold())
     return bool(turn.agent_documents) and any(
         source_hint.casefold() in doc.document["source"]["filename"].casefold() for doc in turn.agent_documents)
 
@@ -164,16 +176,23 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
         row = {"mode": "guided" if settings.talk_guided else "local", "case": case, "trial": trial,
                "turn": number, "expected": expected, "passed": False}
         try:
-            knowledge = TalkKnowledge(settings, catalog=KnowledgeCatalog(settings, factory))
+            stages = {"message_id": "dry-run", "stages_ms": {}, "stage_calls": {}}
+            meta = {"message_id": stages["message_id"], TIMING_MARKER: stages}
+            knowledge = _TimedProxy(TalkKnowledge(settings, catalog=KnowledgeCatalog(settings, factory)), meta,
+                                    {"workplace_hints": "hints", "search_candidates": "search",
+                                     "read": "read", "is_current": "verify"})
+            model = _TimedProxy(OpenWebUILLM(settings), meta, {"classify_task_relation": "route",
+                                "agent_action": "model", "review_agent_reply": "review"})
             with turn_budget(settings.talk_turn_budget_seconds):
                 turn = _text_turn(question, flow, {"short_term": {"messages": history}}, None,
-                                  OpenWebUILLM(settings), knowledge, settings)
+                                  model, knowledge, settings)
             valid = assess(turn, expected, previous, step.source_hint)
             row.update(actual=turn.agent_kind or turn.action, passed=valid, structure_ok=valid,
                        sources=len(turn.agent_documents), images=sum(img is not None for _, img in turn.blocks))
             flow = turn.flow if turn.flow is not None else flow
             previous = " ".join(t for t, _ in turn.blocks if t).strip()
-            row.update(seconds=round(time.monotonic()-started, 2), trace=list(trace.events))
+            row.update(seconds=round(time.monotonic()-started, 2), trace=list(trace.events),
+                       timings_ms=stages["stages_ms"], calls=stages["stage_calls"])
             if show:
                 row.update(question=question, answer=previous)
             if evaluate and row["passed"] and expected != "human":
@@ -202,6 +221,7 @@ def main(argv=None):
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--case", action="append", choices=CASES)
     select.add_argument("--stdin", action="store_true", help="Read one custom JSON dialogue from stdin")
+    select.add_argument("--explore", action="store_true", help="Accept a new question or a grounded solution")
     parser.add_argument("--judge", action="store_true", help="Extra model review for structurally valid responses")
     args = parser.parse_args(argv)
     if args.stdin:
@@ -212,6 +232,9 @@ def main(argv=None):
         except ValueError:
             parser.error("Expected a JSON array of 1 to 20 steps (message, expected, optional source_hint)")
         suite = {"custom": steps}
+    elif args.explore:
+        suite = {name: [Step(message=q, expected="progress") for q in questions]
+                 for name, questions in EXPLORATORY.items()}
     else:
         suite = {case: [Step(message=q, expected=e, source_hint=SOURCE_HINTS.get(case, ""))
                         for q, e in CASES[case]] for case in args.case or CASES}
@@ -243,6 +266,9 @@ def main(argv=None):
             failures = {(r["case"], r["trial"]) for r in rows if not r["passed"]}
             print(json.dumps({"mode": "guided" if guided else "local", "passed": sum(r["passed"] for r in rows),
                               "dialogues_passed": len(groups - failures), "dialogues_total": len(groups),
+                              "with_instruction": len({(r["case"], r["trial"]) for r in rows
+                                                       if r.get("actual") == "instruction" and r["passed"]}),
+                              "quality_review": "same_model" if args.judge else "structure_only",
                               "structure_passed": sum(bool(r.get("structure_ok")) for r in rows),
                               "needs_review": sum(r.get("quality") == "needs_review" for r in rows),
                               "judged": sum("quality" in r for r in rows),

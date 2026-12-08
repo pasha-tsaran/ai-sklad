@@ -102,7 +102,8 @@ def test_new_request_cannot_reuse_evidence_or_question_limit():
     history = [{"role": "user", "sequence": 1, "content": "По кабелю"}]
     turn = run("Новый вопрос. Пропала связь", model, flow, {"short_term": {"messages": history}})
     assert not turn.agent_documents and len(turn.flow["agent"]["clarifications"]) == 1
-    assert model.payloads[0]["context"]["clarifications_left"] == 3
+    assert not model.payloads[0]["context"]["pause_questions"]
+    assert model.payloads[0]["context"]["stalled_turns"] == 0
 
 
 @pytest.mark.parametrize("rating,positive", [("Не помогло", False), ("Ответ понравился", True)])
@@ -121,7 +122,7 @@ def test_votes_match_original_problem_and_followup_together(talk, rating, positi
                      {"action": "search_knowledge", "query": "кабель"}, read(doc), answer(doc))
     assert talk.process(knowledge, model)
     talk.incoming(rating, 3)
-    assert talk.process(knowledge, Agent())
+    assert talk.process(knowledge, Agent(ask("На каком этапе возникла трудность?")) if not positive else Agent())
     with talk.env.factory() as session:
         def votes(problem, followup):
             return learned_feedback(session, talk.account_id, followup, previous=question_key(problem))

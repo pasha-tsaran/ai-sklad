@@ -22,7 +22,8 @@ from app.services.rag.talk import KnowledgeUnavailable
 
 
 PAGE_CHARS = 12000
-MAX_CLARIFICATIONS = 3
+GUIDED_MAX_CLARIFICATIONS = 3
+MAX_STALLED_TURNS = 3
 _PLAIN_LANGUAGE = re.compile(
     r"\b(?:не (?:разбираюсь|понимаю термин\w*|знаю как это называется)|"
     r"(?:объясни\w*|скажи\w*|можно) (?:по)?проще|простыми словами|я нович\w*)\b", re.I)
@@ -33,26 +34,24 @@ def _difficulty_only(message):
         r"(?:я )?" + _PLAIN_LANGUAGE.pattern + r"(?: в \w+)?(?: пожалуйста)?", normalized_query(message)))
 
 
-def _question_problem(draft):
-    """Reject compound requests. Comparing the requested facts belongs to dialogue review."""
-    text = normalized_query(draft)
-    if re.search(r"\b(?:как\w*|где|что|когда|кто|сколько|чем|насколько)\b.+?\bи "
-                 r"(?:(?:в|на|при|с|из|у) )?(?:как\w*|где|что|когда|кто|сколько|чем)\b", text):
-        return "multiple_questions"
-    return None
-
-
-def _validate_question(action, asked, guided):
-    if len(asked) >= MAX_CLARIFICATIONS:
+def _validate_question(action, asked, guided, paused):
+    if paused:
         raise ValueError("ClarificationLimit")
-    if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
-            or question_key(action.blocks[0].text) in asked):
+    if len(action.blocks) != 1 or not action.blocks[0].text.strip():
         raise ValueError("RephraseClarification")
-    if not guided:
-        issue = _question_problem(action.blocks[0].text)
-        if issue:
-            event("talk.local_question_rejected", reason=issue)
-            raise ValueError("RephraseClarification")
+    text = action.blocks[0].text
+    if (guided and text.count("?") > 1) or question_key(text) in asked:
+        raise ValueError("RephraseClarification")
+
+
+def _progress(saved, message):
+    """Only repeated replies or explicit uncertainty consume the no-progress budget."""
+    prior = saved.get("reply_keys", [])
+    key = question_key(_redact(message))
+    stalled = bool(saved.get("clarifications")) and (
+        _difficulty_only(message) or key in prior or normalized_query(message) in {"не вижу", "не понимаю"})
+    misses = min(MAX_STALLED_TURNS, saved.get("stalled_turns", 0) + 1) if stalled else 0
+    return misses, [*prior, key][-6:] if key else prior
 
 
 def _adapt_local(context, message, memory, saved, knowledge):
@@ -64,16 +63,15 @@ def _adapt_local(context, message, memory, saved, knowledge):
     unknown = is_unknown_answer(message)
     difficulty = unknown or bool(_PLAIN_LANGUAGE.search(text))
     context["plain_language"] = difficulty or bool(saved.get("plain_language"))
-    context["allow_handoff"] = (len(previous) >= 2 or bool(saved.get("sources"))
+    misses, _ = _progress(saved, message)
+    context["stalled_turns"] = misses
+    context["pause_questions"] = misses >= MAX_STALLED_TURNS
+    context["allow_handoff"] = (misses >= 2 or len(previous) >= 2 or bool(saved.get("sources"))
                                 or direct_intent(message) == "HUMAN")
     if previous:
         context["previous_question"] = memory["expected_reply"]
-    # Do not discard useful details in a mixed reply or intercept requests for a person.
-    if (_difficulty_only(message) and previous and context["clarifications_left"] and not requests_support_form(message)
-            and not saved.get("sources")):
-        context["ask_observation"] = True
     hints = getattr(knowledge, "workplace_hints", None)
-    if (callable(hints) and not saved.get("sources") and not context.get("ask_observation")
+    if (callable(hints) and not saved.get("sources") and not _difficulty_only(message)
             and not _simple_social(message) and direct_intent(message) != "HUMAN"):
         try:
             titles = hints((memory["goal"] + " " + message).strip()[:1000])
@@ -371,7 +369,7 @@ def _remember_diagnosis(turn, action, saved, message, goal):
     key = diagnosis_key(message, prior.get("clarification_key"))
     if action.kind == "clarification":
         text = action.blocks[0].text
-        agent["clarifications"] = [*asked, question_key(text)]
+        agent["clarifications"] = [*asked, question_key(text)][-6:]
         agent["clarification_key"] = key
         agent["memory"]["expected_reply"] = _redact(text)[:500]
         if not agent["memory"]["goal"]:
@@ -583,10 +581,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
     pending_search = None
     isolated_calls = 0
-    # Short replies usually only supply a missing value. Keep the goal in their
-    # normal intake and reserve a separate model call for longer descriptions.
-    after_difficulty = relation == "current" and saved.get("plain_language") and len(text.split()) >= 4
-    if (local and not guided and (relation == "unclear" or after_difficulty) and saved.get("clarifications")
+    if (local and not guided and relation == "unclear" and saved.get("clarifications")
             and not saved.get("sources") and not continuing_steps):
         if _difficulty_only(message):
             relation = "current"
@@ -600,15 +595,11 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 probe = AgentAction.model_validate(llm.agent_action({
                     "message": message, "intake": True, "standalone_check": True,
                     "memory": TaskMemory().model_dump(), "tool_results": [],
-                    "context": {"short_term": {"messages": []}, "clarifications_left": MAX_CLARIFICATIONS,
-                                "allow_handoff": False},
+                    "context": {},
                 }))
                 if probe.action == "search_knowledge" and probe.query.strip():
                     pending_search = probe.query.strip()
-                    # Keep conditions and exclusions for the current task. Only a
-                    # genuinely ambiguous boundary needs isolation from old facts.
-                    if relation == "unclear":
-                        relation = "new"
+                    relation = "new"
             except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
                 event("talk.local_standalone_failed")
             event("talk.local_standalone_check", ready=bool(pending_search))
@@ -642,11 +633,14 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         agent_context["task_relation"] = "unclear"
     asked = saved.get("clarifications", []) if local else []
     needs_question = relation == "unclear"
+    adaptive = local and not guided
+    paused = len(asked) >= GUIDED_MAX_CLARIFICATIONS
     if local:
-        agent_context["clarifications_left"] = max(0, MAX_CLARIFICATIONS - len(asked))
-        if not guided:
+        if adaptive:
             _adapt_local(agent_context, message, memory, saved, knowledge)
-            needs_question |= bool(agent_context.get("ask_observation"))
+            paused = agent_context["pause_questions"]
+        else:
+            agent_context["clarifications_left"] = max(0, GUIDED_MAX_CLARIFICATIONS - len(asked))
         if type(boundary) is not int:
             # Unscoped history from older sessions cannot establish conditions for a new request.
             agent_context["short_term"] = {"messages": []}
@@ -721,6 +715,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             raise ValueError("InvalidReplyReview") from None
 
     rejected_replies = 0
+    rejected_actions = set()
     for index in range(call_limit):
         if model_calls >= call_limit:
             failure = "CallLimit"
@@ -776,7 +771,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             failure = "InvalidActionContract"
             event("talk.agent_action_rejected", action="decode", call=model_calls, error_code=failure)
             invalid_actions += 1
-            if guided and invalid_actions >= 2:
+            if (guided or adaptive) and invalid_actions >= 2:
                 break
             payload["tool_results"].append({"error": "InvalidActionContract", "retry": "Return valid AgentAction JSON"})
             continue
@@ -787,7 +782,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         event("talk.agent_action", action=action.action, call=model_calls)
         try:
             if needs_question:
-                expected_kind = "clarification" if len(asked) < MAX_CLARIFICATIONS else "conversation"
+                expected_kind = "conversation" if paused else "clarification"
                 if action.action != "reply" or (action.kind != expected_kind and action.kind != "conversation"):
                     raise ValueError("ClarifyBeforeInstruction" if expected_kind == "clarification" else "ClarificationLimit")
             if action.action == "search_knowledge":
@@ -851,12 +846,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if local and action.kind != "instruction" and any(b.references or b.images for b in action.blocks):
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if local and action.kind == "clarification":
-                    _validate_question(action, asked, guided)
+                    _validate_question(action, asked, guided, paused)
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
                     _attach_exact_evidence(action, complete)
                 has_sources = first and (first["candidates"] or first.get("other_titles"))
-                if action.kind == "conversation" and (continuing_steps or has_sources) and len(asked) < MAX_CLARIFICATIONS:
+                if not adaptive and action.kind == "conversation" and (continuing_steps or has_sources) and not paused:
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if action.kind == "no_knowledge" and first is not None and not tried_reformulation:
                     raise ValueError("TrySearchByDifferentWordsOrActionsBeforeNoKnowledge")
@@ -883,9 +878,13 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                               }, review_context_limit=limit)
                 if local:
                     if original_kind == "conversation" and action.kind == "clarification":
-                        _validate_question(action, asked, guided)
+                        _validate_question(action, asked, guided, paused)
                         event("talk.local_question_reclassified")
                     _remember_diagnosis(turn, action, saved, message, memory["goal"])
+                    if adaptive and action.kind in {"clarification", "conversation"} and not action.new_task:
+                        state = turn.flow["agent"]
+                        state["stalled_turns"], state["reply_keys"] = _progress(saved, message)
+                        event("talk.dialogue_progress", stalled_turns=state["stalled_turns"], paused=paused)
                     if agent_context.get("plain_language") and not action.new_task:
                         turn.flow["agent"]["plain_language"] = True
                     turn.flow["agent"]["start_sequence"] = boundary or next_sequence
@@ -902,12 +901,18 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "InvalidReplyReview" if isinstance(error, ValidationError) else str(error))
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
-            if local and failure in {"ClarifyBeforeInstruction", "RephraseClarification", "ClarificationLimit",
-                                     "ReplyReviewContextBudget", "DocumentExceedsContextBudget"}:
-                needs_question = True
-                payload["clarify_only"] = True
-                # Only a question or a handoff offer can follow. Remove the rejected
-                # procedure and media so the repair does not overflow the window.
+            discard = local and (failure in {"ClarifyBeforeInstruction", "ClarificationLimit",
+                                             "ReplyReviewContextBudget", "DocumentExceedsContextBudget"}
+                                 or (guided and failure == "RephraseClarification"))
+            if discard:
+                # A different query may find a common procedure. Revoke the old evidence
+                # before letting the model reconsider. Never reuse a rejected draft.
+                if adaptive and not needs_question and failure in {"ClarifyBeforeInstruction", "ClarificationLimit"}:
+                    payload["intake"] = True
+                    allowed.clear()
+                else:
+                    needs_question = True
+                    payload["clarify_only"] = True
                 payload["tool_results"] = []
                 loaded.clear()
                 ranges.clear()
@@ -921,10 +926,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 # It is model input for repair, not conversation history and not delivery content.
                 payload["reply_repair"] = {
                     "error_code": failure, "kind": action.kind,
-                    "blocks": [] if needs_question else [block.model_dump() for block in action.blocks],
+                    "blocks": [] if needs_question or discard else [block.model_dump() for block in action.blocks],
                 }
-                if local and not guided and failure == "RephraseClarification" and len(asked) < MAX_CLARIFICATIONS:
-                    agent_context["ask_observation"] = True
+                if adaptive and failure == "RephraseClarification":
                     payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000] if action.blocks else ""
                     payload["reply_repair"]["feedback"] = [{"index": 0, "reason": "RephraseClarification"}]
                 if isinstance(error, ReplyReviewRejected):
@@ -935,30 +939,26 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                             and reasons == {"unsupported_content"} and not payload.get("extract_attempted")):
                         payload["extract_attempted"] = True
                         payload["reply_repair"]["select_lines"] = True
-                    rejected_offer = (reasons == {"premature_handoff"} and relation == "current"
-                                      and asked and not saved.get("sources") and not _difficulty_only(message)
-                                      and direct_intent(message) is None and not _simple_social(message)
-                                      and not _step_confirmed(message) and not needs_question)
-                    if (local and not guided and (reasons == {"already_answered"} or rejected_offer) and not searches
-                            and relation != "unclear" and not agent_context.get("ask_observation")):
-                        pending_search = _redact(" ".join(dict.fromkeys(filter(None, [message, memory["goal"]]))))[:1000]
-                        needs_question = False
-                        payload.pop("clarify_only", None)
-                        payload.pop("reply_repair", None)
-                        event("talk.local_search_after_handoff" if rejected_offer else "talk.local_search_after_confirmation")
-                        continue
-                    elif local and action.kind in {"clarification", "conversation"} and len(action.blocks) == 1:
-                        needs_question = True
-                        payload["clarify_only"] = True
-                        if not guided and reasons & {"same_question", "too_complex", "premature_handoff",
-                                                     "foreign_assumption"} and len(asked) < MAX_CLARIFICATIONS:
-                            agent_context["ask_observation"] = True
+                    if local and action.kind in {"clarification", "conversation"} and len(action.blocks) == 1:
+                        if guided or reasons & {"unsafe_request", "unsupported_claim", "unsupported_content"}:
+                            needs_question = True
+                            payload["clarify_only"] = True
                         payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000]
                 if isinstance(error, UnprovenLiteral):
                     payload["reply_repair"]["unsupported_literal"] = {"index": error.index, "value": error.value}
             if code in {"ReplyReviewerUnavailable", "CallLimit"} or (not local and code == "ReplyReviewContextBudget"):
                 break
-            if action.action == "reply":
+            if adaptive:
+                # Stop identical rejected attempts with no change to the available evidence.
+                signature = (failure, action.action, action.kind, normalized_query(action.query),
+                             action.file_id, action.offset, tuple(b.model_dump_json() for b in action.blocks),
+                             len(searches), tuple(ranges.items()))
+                if signature in rejected_actions:
+                    event("talk.repeated_action_stopped", action=action.action, error_code=failure)
+                    failure = "RepeatedAction"
+                    break
+                rejected_actions.add(signature)
+            if action.action == "reply" and not adaptive:
                 rejected_replies += 1
                 if rejected_replies >= 3:  # Initial draft plus at most two repairs.
                     failure = "ReplyRepairLimit"
