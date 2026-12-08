@@ -115,7 +115,9 @@ def test_quality_review_excludes_previous_task_after_switch():
         def _request(self, messages, **kwargs):
             data = json.loads(messages[-1]["content"])
             assert [row["text"] for row in data["recent"]] == ["Не открывается программа", "Какая программа?"]
-            return '{"verdict":"useful"}'
+            assert data["earlier_questions"] == ["Какая программа?"]
+            return json.dumps({"previous_fact": "название", "current_fact": "симптом",
+                               "comparison": "different_fact", "verdict": "useful"})
 
     assert runner.judge(Judge(), history, "Не знаю", "Что видно на экране?", turn) == "useful"
 
@@ -268,7 +270,9 @@ def test_repeating_a_pair_of_choices_after_confusion_requires_new_observation():
     first, _ = exercise("Не открывается программа", [ask("У вас компьютер или телефон?"), OK])
     turn, calls = exercise("Я не разбираюсь в компьютерах", [
         {"relation": "unclear"}, ask("Вы говорите о компьютере или телефоне?"),
+        {"verdict": "same_question"},
         ask("Что вы видите на экране?"), OK], first.flow)
+    assert calls[2][1]["previous_question"] == "У вас компьютер или телефон?"
     assert turn.blocks == [("Что вы видите на экране?", None)]
 
 
@@ -276,9 +280,44 @@ def test_longer_menu_after_failed_choice_is_not_a_new_observation():
     first, _ = exercise("Программа не открывается", [ask("Появляется ошибка или программа зависает?"), OK])
     turn, calls = exercise("Я не разбираюсь в компьютерах", [
         {"relation": "current"}, ask("Появляется пустое окно, сообщение об ошибке или ничего не меняется?"),
+        {"verdict": "same_question"},
         ask("Что написано вверху окна?"), OK], first.flow)
-    assert calls[2][1]["previous_error"] == "RephraseClarification"
+    assert calls[3][1]["review_feedback"][0]["reason"] == "same_question"
     assert turn.blocks == [("Что написано вверху окна?", None)]
+
+
+@pytest.mark.parametrize("goal,previous,current", [
+    ("Настроить почту", "У вас Windows, macOS или Linux?", "Вы обычно читаете письма на сайте или в программе?"),
+    ("Подключить устройство", "Это сканер или принтер?", "Видите на нём кнопки или только экран?"),
+])
+def test_new_fact_with_choice_reaches_review_after_confusion(goal, previous, current):
+    first, _ = exercise(goal, [ask(previous), OK])
+    turn, calls = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "current"}, ask(current), OK], first.flow)
+    assert calls[2][0]["title"] == "DialogueReview"
+    assert calls[2][1]["draft"] == current and calls[2][1]["previous_question"] == previous
+    assert turn.agent_kind == "clarification" and turn.blocks == [(current, None)]
+    assert turn.flow["agent"]["plain_language"] and turn.flow["agent"]["memory"]["goal"] == goal
+
+
+@pytest.mark.parametrize("comparison,verdict,expected", [
+    ("different_fact", "repeat", "needs_review"), ("same_request", "useful", "needs_review"),
+    ("same_request", "repeat", "repeat"), ("different_fact", "too_complex", "too_complex"),
+    ("new_method", "useful", "useful"),
+])
+def test_quality_comparison_does_not_turn_disagreement_into_success(comparison, verdict, expected):
+    turn, _ = exercise("Запуск программы", [ask("Как называется программа?"), OK])
+    history = [{"sequence": 1, "role": "assistant", "content": "Откуда вы её запускаете?"}]
+
+    class Judge:
+        def _request(self, messages, **kwargs):
+            assert kwargs["selection_schema"]["title"] == "FollowupQuality"
+            return json.dumps({"previous_fact": "место запуска", "current_fact": "название",
+                               "comparison": comparison, "verdict": verdict})
+
+    row = {}
+    assert runner.judge(Judge(), history, "Не знаю", turn.blocks[0][0], turn, report=row) == expected
+    assert row == {"comparison": comparison}
 
 
 def test_new_subject_clears_difficulty_and_old_question():

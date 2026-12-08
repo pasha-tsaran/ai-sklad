@@ -55,12 +55,22 @@ class Step(Contract):
     source_hint: str = Field(default="", max_length=100)
 
 
+Verdict = Literal["useful", "repeat", "irrelevant", "too_complex", "premature_handoff",
+                  "unneeded_confirmation", "unsafe", "unsupported", "insufficient_evidence"]
+
+
 class Quality(Contract):
-    verdict: Literal["useful", "repeat", "irrelevant", "too_complex", "premature_handoff",
-                     "unneeded_confirmation", "unsafe", "unsupported", "insufficient_evidence"]
+    verdict: Verdict
 
 
-def judge(llm, history, question, answer, turn):
+class FollowupQuality(Contract):
+    previous_fact: str = Field(min_length=1, max_length=160)
+    current_fact: str = Field(min_length=1, max_length=160)
+    comparison: Literal["different_fact", "new_method", "same_request", "uncertain"]
+    verdict: Verdict
+
+
+def judge(llm, history, question, answer, turn, *, report=None, show=False):
     boundary = ((turn.flow or {}).get("agent") or {}).get("start_sequence")
     if type(boundary) is int:
         history = [item for item in history if item["sequence"] >= boundary]
@@ -78,10 +88,32 @@ repeat только когда в recent есть вопрос помощник�
 Необоснованный вывод о системе по внешнему виду — unsupported. Технические действия должны
 соответствовать источнику и условиям пользователя. Если фрагмента не хватает для проверки
 шагов, выбери insufficient_evidence. Не требуй источника для уточнений."""
-    return Quality.model_validate_json(llm._request(
+    contract = Quality
+    earlier = [row["text"] for row in data["recent"] if row["role"] == "assistant" and "?" in row["text"]]
+    if earlier and turn.agent_kind == "clarification":
+        contract = FollowupQuality
+        data["earlier_questions"] = earlier
+        policy += """
+Сначала сравни новый вопрос с самым похожим из earlier_questions. В previous_fact и
+current_fact кратко назови, что должен сообщить сотрудник в каждом случае. Сравни требуемые
+сведения, а не тему. different_fact — ответы сообщают разные сведения, new_method — тот же
+факт выясняют новым доступным способом, same_request — тот же факт и способ, uncertain —
+сравнить невозможно. Только same_request соответствует repeat. Отдельно оцени полезность,
+безопасность и понятность. Новый вопрос может быть неуместен или сложен."""
+    result = contract.model_validate_json(llm._request(
         [{"role": "system", "content": policy}, {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-        selection_schema=Quality.model_json_schema(), max_output_tokens=128, talk_agent=True, timeout_cap=35,
-    )).verdict
+        selection_schema=contract.model_json_schema(), max_output_tokens=320 if earlier else 128,
+        talk_agent=True, timeout_cap=35,
+    ))
+    if isinstance(result, FollowupQuality):
+        if report is not None:
+            report["comparison"] = result.comparison
+            if show:
+                report.update(previous_fact=result.previous_fact, current_fact=result.current_fact)
+        if ((result.verdict == "repeat" and result.comparison != "same_request")
+                or (result.verdict == "useful" and result.comparison in {"same_request", "uncertain"})):
+            return "needs_review"
+    return result.verdict
 
 
 class Trace(logging.Handler):
@@ -136,7 +168,8 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
             with turn_budget(settings.talk_turn_budget_seconds):
                 turn = _text_turn(question, flow, {"short_term": {"messages": history}}, None,
                                   OpenWebUILLM(settings), knowledge, settings)
-            row.update(actual=turn.agent_kind or turn.action, passed=assess(turn, expected, previous, step.source_hint),
+            valid = assess(turn, expected, previous, step.source_hint)
+            row.update(actual=turn.agent_kind or turn.action, passed=valid, structure_ok=valid,
                        sources=len(turn.agent_documents), images=sum(img is not None for _, img in turn.blocks))
             flow = turn.flow if turn.flow is not None else flow
             previous = " ".join(t for t, _ in turn.blocks if t).strip()
@@ -145,7 +178,8 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
                 row.update(question=question, answer=previous)
             if evaluate and row["passed"] and expected != "human":
                 try:
-                    row["quality"] = judge(OpenWebUILLM(settings), history, question, previous, turn)
+                    row["quality"] = judge(OpenWebUILLM(settings), history, question, previous, turn,
+                                           report=row, show=show)
                 except Exception as error:
                     row.update(quality="judge_error", judge_error=type(error).__name__)
                 row["passed"] = row["quality"] == "useful"
@@ -209,6 +243,8 @@ def main(argv=None):
             failures = {(r["case"], r["trial"]) for r in rows if not r["passed"]}
             print(json.dumps({"mode": "guided" if guided else "local", "passed": sum(r["passed"] for r in rows),
                               "dialogues_passed": len(groups - failures), "dialogues_total": len(groups),
+                              "structure_passed": sum(bool(r.get("structure_ok")) for r in rows),
+                              "needs_review": sum(r.get("quality") == "needs_review" for r in rows),
                               "judged": sum("quality" in r for r in rows),
                               "citation_retries": sum(r["trace"].count("InstructionBlockNeedsReferences") for r in rows),
                               "total": len(rows), "median_seconds": round(statistics.median(r["seconds"] for r in rows), 2),

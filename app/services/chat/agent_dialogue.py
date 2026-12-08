@@ -33,29 +33,23 @@ def _difficulty_only(message):
         r"(?:я )?" + _PLAIN_LANGUAGE.pattern + r"(?: в \w+)?(?: пожалуйста)?", normalized_query(message)))
 
 
-def _question_problem(previous, draft, observation):
-    """Catch compound requests and re-use of the same pair of choices after confusion."""
+def _question_problem(draft):
+    """Reject compound requests. Comparing the requested facts belongs to dialogue review."""
     text = normalized_query(draft)
     if re.search(r"\b(?:как\w*|где|что|когда|кто|сколько|чем|насколько)\b.+?\bи "
                  r"(?:(?:в|на|при|с|из|у) )?(?:как\w*|где|что|когда|кто|сколько|чем)\b", text):
         return "multiple_questions"
-    if observation and previous and re.search(r"\b(?:или|либо)\b", text):
-        # A failed choice followed by a longer menu is still a choice. Change the
-        # way the user provides information, even when the options were reworded.
-        if re.search(r"\b(?:или|либо)\b", normalized_query(previous)):
-            return "repeated_choice_format"
     return None
 
 
-def _validate_question(action, asked, context, guided):
+def _validate_question(action, asked, guided):
     if len(asked) >= MAX_CLARIFICATIONS:
         raise ValueError("ClarificationLimit")
     if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
             or question_key(action.blocks[0].text) in asked):
         raise ValueError("RephraseClarification")
     if not guided:
-        issue = _question_problem(context.get("previous_question"), action.blocks[0].text,
-                                  context.get("ask_observation"))
+        issue = _question_problem(action.blocks[0].text)
         if issue:
             event("talk.local_question_rejected", reason=issue)
             raise ValueError("RephraseClarification")
@@ -857,7 +851,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if local and action.kind != "instruction" and any(b.references or b.images for b in action.blocks):
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if local and action.kind == "clarification":
-                    _validate_question(action, asked, agent_context, guided)
+                    _validate_question(action, asked, guided)
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
                     _attach_exact_evidence(action, complete)
@@ -889,7 +883,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                               }, review_context_limit=limit)
                 if local:
                     if original_kind == "conversation" and action.kind == "clarification":
-                        _validate_question(action, asked, agent_context, guided)
+                        _validate_question(action, asked, guided)
                         event("talk.local_question_reclassified")
                     _remember_diagnosis(turn, action, saved, message, memory["goal"])
                     if agent_context.get("plain_language") and not action.new_task:
