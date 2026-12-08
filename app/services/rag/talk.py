@@ -622,10 +622,14 @@ class TalkKnowledge:
     def prefetch_candidates(self, query):
         return self._agent_candidates(query, initial=True)
 
+    def quick_candidates(self, query):
+        """Bounded local discovery only. The agent can still request a full hybrid search."""
+        return self._agent_candidates(query, initial=True, quick=True)
+
     def search_candidates(self, query):
         return self._agent_candidates(query, initial=False)
 
-    def _agent_candidates(self, query, *, initial):
+    def _agent_candidates(self, query, *, initial, quick=False):
         """Discovery only: the dialogue agent, not a second model, chooses what to read."""
         from types import SimpleNamespace
         from app.services.rag.catalog import bm25_rank, reciprocal_rank_fusion
@@ -641,6 +645,29 @@ class TalkKnowledge:
                     card={"title": item["filename"]}, content=item["filename"],
                 ) for key, item in files.items()}
                 lexical = bm25_rank(query, searchable)
+                if quick:
+                    # Give the model enough original context to distinguish procedures.
+                    # Do not expose the term index, registry or the rest of the collection.
+                    from app.services.chat.memory import _redact
+
+                    candidates = []
+                    terms = _terms(query)
+                    for key in lexical[:4]:
+                        entry = entries.get(key)
+                        description = {}
+                        if entry:
+                            excerpt = _discovery_excerpt(entry, terms)["excerpt"]
+                            conditions = entry.card.get("conditions", []) + entry.card.get("requirements", [])
+                            condition = max((part["text"] for part in conditions if part["text"] != excerpt),
+                                            key=lambda t: len(terms & _terms(t)), default="")
+                            description["excerpt"] = _redact(excerpt)[:220]
+                            if condition:
+                                description["condition_excerpt"] = _redact(condition)[:140]
+                        candidates.append({"file_id": key, "title": _redact(files[key]["filename"])[:140],
+                                           "knowledge_id": files[key]["knowledge_id"], "description": description,
+                                           "sha256": entry.source["sha256"] if entry else None})
+                    return {"candidates": candidates, "search_method": "local_cards",
+                            "search_degraded": entries.keys() != files.keys()}
                 titles = {key: row["filename"] for key, row in files.items()}
                 compact = len(json.dumps(titles, ensure_ascii=False)) <= MAX_SELECTION_CATALOGUE_CHARS
                 # The initial turn can see every approved title and rank the

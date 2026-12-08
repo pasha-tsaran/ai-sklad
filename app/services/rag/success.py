@@ -233,6 +233,10 @@ class SuccessfulTalkKnowledge:
         return self.delegate.search_candidates(query)
 
     @property
+    def quick_candidates(self):
+        return getattr(self.delegate, "quick_candidates", None)
+
+    @property
     def workplace_hints(self):
         return getattr(self.delegate, "workplace_hints", None)
 

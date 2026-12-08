@@ -170,6 +170,48 @@ def test_model_chooses_search_and_validates_exact_step():
     assert calls[-1][1]["proposed"]["blocks"][0]["references"][0]["quote"] == step
 
 
+def test_local_cards_precede_model_and_allow_direct_read_with_full_review():
+    source = Sources([approved()])
+    source.quick_candidates = source.search_candidates
+    turn, calls = exercise("Выбрать панель Альфа", [
+        {"action": "read_instruction", "file_id": "doc1"},
+        {"action": "reply", "kind": "instruction", "blocks": [{"text": "1. Выберите панель Альфа."}]},
+        {"applicability": "confirmed", "user_quotes": ["Выбрать панель Альфа"],
+         "blocks": [{"index": 0, "verdict": "grounded"}]},
+    ], knowledge=source)
+    assert calls[0][1]["tool_results"][0]["initial"] and turn.agent_documents
+    assert len(source.searches) == len(source.reads) == len(source.checks) == 1
+    assert len(calls) == 3
+
+
+def test_local_cards_can_lead_to_question_without_opening_arbitrary_first_result():
+    source = Sources()
+    source.quick_candidates = source.search_candidates
+    turn, calls = exercise("Выбор панели", [
+        {"action": "reply", "kind": "clarification", "blocks": [{"text": "Что видно в окне?"}]}, OK,
+    ], knowledge=source)
+    assert turn.agent_kind == "clarification" and not source.reads
+    assert calls[0][1]["tool_results"][0]["result"]["candidates"][0]["file_id"] == "doc1"
+
+
+def test_discovery_does_not_consume_hybrid_retry_or_grant_source_authority():
+    source = Sources()
+    source.quick_candidates = source.search_candidates
+    turn, calls = exercise("Выбор панели", [
+        {"action": "search_knowledge", "query": "Выбор панели"},
+        {"action": "reply", "kind": "clarification", "blocks": [{"text": "Где видна панель?"}]}, OK,
+    ], knowledge=source)
+    assert len(source.searches) == 2 and not turn.agent_documents
+    assert len(calls[1][1]["tool_results"]) == 2
+
+
+def test_neutral_label_cannot_authorize_steps_in_question():
+    turn, _ = exercise("Не получается", [
+        ask("Что видно? Попробуйте открыть меню."), OK, ask("Что видно на экране?"), OK,
+    ])
+    assert turn.blocks == [("Что видно на экране?", None)]
+
+
 def test_compact_hints_only_use_current_collection_metadata():
     knowledge, state = provider(revoked=True)
     hints = knowledge.workplace_hints("Не печатается PDF в Acrobat")

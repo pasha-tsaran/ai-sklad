@@ -71,7 +71,8 @@ def _adapt_local(context, message, memory, saved, knowledge):
     if previous:
         context["previous_question"] = memory["expected_reply"]
     hints = getattr(knowledge, "workplace_hints", None)
-    if (callable(hints) and not saved.get("sources") and not _difficulty_only(message)
+    if (not callable(getattr(knowledge, "quick_candidates", None)) and callable(hints)
+            and not saved.get("sources") and not _difficulty_only(message)
             and not _simple_social(message) and direct_intent(message) != "HUMAN"):
         try:
             titles = hints((memory["goal"] + " " + message).strip()[:1000])
@@ -648,10 +649,29 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         snippets = [row for row in short.get("summary", []) if row.get("sequence", 0) >= boundary]
         if snippets:
             agent_context["short_term"]["summary"] = snippets
+    discover = getattr(knowledge, "quick_candidates", None)
+    if (adaptive and callable(discover) and not needs_question and not pending_search and not legacy
+            and not saved.get("sources") and not continuing_steps and not _simple_social(message)
+            and not requests_support_form(message) and direct_intent(message) != "HUMAN"):
+        # The current statement takes precedence. Earlier assistant guesses are never search terms.
+        goal = memory.get("goal", "")
+        parts = [message] if not _difficulty_only(message) else []
+        if goal and goal != message:
+            parts.append(goal)
+        query = _redact(" ".join(parts)).strip()[:1000]
+        if query:
+            try:
+                result = reorder_candidates(discover(query), feedback)
+                event("talk.local_discovery", candidates=len(result["candidates"]),
+                      degraded=result.get("search_degraded", False))
+                if result["candidates"]:
+                    initial_result = {"tool": "search_knowledge", "query": query, "result": result, "initial": True}
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                event("talk.local_discovery_unavailable")
     payload = {"message": message, "context": agent_context, "memory": memory,
                "active_sources": saved.get("sources", []), "previous_progress": legacy,
                "tool_results": [initial_result] if initial_result else []}
-    if local and not payload["active_sources"] and not legacy and not continuing_steps:
+    if local and not initial_result and not payload["active_sources"] and not legacy and not continuing_steps:
         payload["intake"] = True
     if needs_question:
         payload["clarify_only"] = True
@@ -671,7 +691,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     # Speculatively open one indexed candidate. Its rank alone never authorizes
     # an answer. The model can still choose another original or refine its search.
     candidates = (first or {}).get("candidates", [])
-    if candidates and candidates[0].get("sha256"):
+    if not adaptive and candidates and candidates[0].get("sha256"):
         lead = candidates[0]
         file_id = lead["file_id"]
         try:
@@ -689,7 +709,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     failure = "CallLimit"
     model_failed = False
     knowledge_failed = bool(initial_result and (first is None or first.get("search_degraded")))
-    verified_search = first is not None and not first.get("search_degraded", False)
+    verified_search = not adaptive and first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
     model_calls = isolated_calls
     call_limit = min(settings.talk_agent_max_calls, 8) if guided else settings.talk_agent_max_calls

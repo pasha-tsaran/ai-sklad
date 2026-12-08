@@ -139,6 +139,8 @@ class Trace(logging.Handler):
             self.events.append(fields.get("response_schema"))
         elif record.msg == "talk.agent_task_relation":
             self.events.append("relation:" + fields["relation"])
+        elif record.msg == "talk.local_discovery":
+            self.events.append("cards:" + str(fields["candidates"]))
         elif record.msg == "talk.local_standalone_check":
             self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
         elif record.msg == "talk.dialogue_progress":
@@ -180,6 +182,7 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
             meta = {"message_id": stages["message_id"], TIMING_MARKER: stages}
             knowledge = _TimedProxy(TalkKnowledge(settings, catalog=KnowledgeCatalog(settings, factory)), meta,
                                     {"workplace_hints": "hints", "search_candidates": "search",
+                                     "quick_candidates": "discovery",
                                      "read": "read", "is_current": "verify"})
             model = _TimedProxy(OpenWebUILLM(settings), meta, {"classify_task_relation": "route",
                                 "agent_action": "model", "review_agent_reply": "review"})

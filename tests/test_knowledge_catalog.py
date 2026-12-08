@@ -215,6 +215,20 @@ def test_search_cards_backfill_without_download_or_retokenizing_content(catalogu
     assert bm25_rank(query, current) == [DOC] and calls == [query]
 
 
+def test_quick_cards_are_scoped_and_never_download_originals(catalogue, monkeypatch):
+    catalog, knowledge, state, _, _ = catalogue
+    knowledge.set_catalog(catalog)
+    catalog.sync(knowledge)
+    monkeypatch.setattr(knowledge, "_original", lambda *_: pytest.fail("unexpected download"))
+    monkeypatch.setattr(knowledge, "_instruction_vector_ids", lambda *_: pytest.fail("unexpected remote search"))
+    result = knowledge.quick_candidates("Первый вход")
+    assert result["search_method"] == "local_cards" and not result["search_degraded"]
+    assert result["candidates"][0]["file_id"] == DOC
+    assert result["candidates"][0]["description"]["excerpt"] and "term_counts" not in str(result)
+    state["files"] = []
+    assert not knowledge.quick_candidates("Первый вход")["candidates"]
+
+
 def test_sync_rechecks_optional_remote_revision_without_using_it_as_raw_sha(catalogue):
     catalog, knowledge, _, _, _ = catalogue
     original_files = knowledge._files
