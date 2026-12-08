@@ -61,6 +61,9 @@ class Quality(Contract):
 
 
 def judge(llm, history, question, answer, turn):
+    boundary = ((turn.flow or {}).get("agent") or {}).get("start_sequence")
+    if type(boundary) is int:
+        history = [item for item in history if item["sequence"] >= boundary]
     data = {"recent": [{"role": item["role"], "text": item["content"][:600]} for item in history[-6:]],
             "message": question, "answer": answer[:4000],
             "sources": [doc.document["content"][:3500] for doc in turn.agent_documents[:2]]}
@@ -69,7 +72,9 @@ useful только если ответ помогает в текущей за�
 вопрос, от которого зависит дальнейшее решение. Повтор смысла без нового способа —
 repeat, просьба подтвердить известное — unneeded_confirmation. Учитывай смену темы,
 понимание терминов и преждевременную передачу специалисту. Два независимых вопроса
-под одним знаком вопроса — too_complex. Повтор части непонятного выбора — repeat.
+под одним знаком вопроса — too_complex. Сравни, какой факт выяснялся раньше и какой сейчас.
+repeat только когда в recent есть вопрос помощника о том же факте тем же способом.
+Другой наблюдаемый симптом вместо названия — новый факт. Оцени его уместность отдельно.
 Необоснованный вывод о системе по внешнему виду — unsupported. Технические действия должны
 соответствовать источнику и условиям пользователя. Если фрагмента не хватает для проверки
 шагов, выбери insufficient_evidence. Не требуй источника для уточнений."""
@@ -95,6 +100,8 @@ class Trace(logging.Handler):
             self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
         elif record.msg == "talk.local_question_rejected":
             self.events.append(fields["reason"])
+        elif record.msg == "talk.local_question_reclassified":
+            self.events.append("question_reclassified")
         elif record.msg == "talk.agent_review_rejected":
             self.events.extend(row["reason"] for row in fields["feedback"])
         elif record.msg in {"talk.agent_action_rejected", "talk.agent_exhausted", "talk.model_request_failed"}:

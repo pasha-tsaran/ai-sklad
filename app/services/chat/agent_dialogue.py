@@ -50,6 +50,20 @@ def _question_problem(previous, draft, observation):
     return None
 
 
+def _validate_question(action, asked, context, guided):
+    if len(asked) >= MAX_CLARIFICATIONS:
+        raise ValueError("ClarificationLimit")
+    if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
+            or question_key(action.blocks[0].text) in asked):
+        raise ValueError("RephraseClarification")
+    if not guided:
+        issue = _question_problem(context.get("previous_question"), action.blocks[0].text,
+                                  context.get("ask_observation"))
+        if issue:
+            event("talk.local_question_rejected", reason=issue)
+            raise ValueError("RephraseClarification")
+
+
 def _adapt_local(context, message, memory, saved, knowledge):
     """A preference is scoped to the task. It is never evidence about a device."""
     from app.services.chat.talk_dialogue import _simple_social
@@ -838,17 +852,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if local and action.kind != "instruction" and any(b.references or b.images for b in action.blocks):
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if local and action.kind == "clarification":
-                    if len(asked) >= MAX_CLARIFICATIONS:
-                        raise ValueError("ClarificationLimit")
-                    if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
-                            or question_key(action.blocks[0].text) in asked):
-                        raise ValueError("RephraseClarification")
-                    if not guided:
-                        issue = _question_problem(agent_context.get("previous_question"), action.blocks[0].text,
-                                                  agent_context.get("ask_observation"))
-                        if issue:
-                            event("talk.local_question_rejected", reason=issue)
-                            raise ValueError("RephraseClarification")
+                    _validate_question(action, asked, agent_context, guided)
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
                     _attach_exact_evidence(action, complete)
@@ -872,12 +876,16 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                             words = normalized_query(approved.candidate.title + " " + approved.document["content"]).split()
                             if label_reply["code"].replace("-", "") not in {w.replace("-", "") for w in words}:
                                 raise ValueError("SourceConflictsWithCurrentRequest")
+                original_kind = action.kind
                 turn = _reply(action, message, flow, memory, complete, knowledge,
                               reviewer=review_reply, review_context={
                                   "message": message, "context": agent_context, "memory": memory,
                                   **({"check_applicability": True} if local and action.kind == "instruction" else {}),
                               }, review_context_limit=limit)
                 if local:
+                    if original_kind == "conversation" and action.kind == "clarification":
+                        _validate_question(action, asked, agent_context, guided)
+                        event("talk.local_question_reclassified")
                     _remember_diagnosis(turn, action, saved, message, memory["goal"])
                     if agent_context.get("plain_language") and not action.new_task:
                         turn.flow["agent"]["plain_language"] = True
@@ -924,6 +932,10 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     payload["reply_repair"]["feedback"] = error.feedback
                     event("talk.agent_review_rejected", feedback=error.feedback)
                     reasons = {row["reason"] for row in error.feedback}
+                    if (local and not guided and action.kind == "instruction"
+                            and reasons == {"unsupported_content"} and not payload.get("extract_attempted")):
+                        payload["extract_attempted"] = True
+                        payload["reply_repair"]["select_lines"] = True
                     if (local and not guided and reasons == {"already_answered"} and not searches
                             and relation != "unclear" and not agent_context.get("ask_observation")):
                         pending_search = " ".join(dict.fromkeys(filter(None, [memory["goal"], message])))[:1000]
@@ -1021,7 +1033,9 @@ def _reply(action, message, flow, memory, complete, knowledge, *, reviewer=None,
     if not trusted_template:
         from app.services.llm.reply_review import check_reply
 
-        check_reply(action, used, review_context or {"message": message}, reviewer, review_context_limit)
+        question = check_reply(action, used, review_context or {"message": message}, reviewer, review_context_limit)
+        if question and action.kind == "conversation":
+            action.kind = "clarification"
     for approved in used.values():
         if not knowledge.is_current(approved.document["source"]):
             raise KnowledgeUnavailable("InstructionChangedBeforeReply")

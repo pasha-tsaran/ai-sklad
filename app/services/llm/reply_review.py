@@ -8,7 +8,7 @@ import json
 import re
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from app.services.llm.support_agent import Contract
 
@@ -24,6 +24,7 @@ class BlockReview(Contract):
 
 class ReplyReview(Contract):
     blocks: list[BlockReview] = Field(min_length=1, max_length=8)
+    _clarification: bool = PrivateAttr(default=False)
 
 
 class InstructionReview(ReplyReview):
@@ -101,6 +102,7 @@ neutral_question — помощник только выясняет цель, н
 устройства или симптомах допустим. Перечисление возможных вариантов в вопросе не является
 рекомендацией или утверждением об их наличии. Для такого вопроса не нужен документ.
 social — обычное общение или предложение помощи специалиста без технических утверждений.
+Если после приветствия или вводной фразы выясняют недостающий факт, это neutral_question.
 Если есть хоть один из следующих признаков, он важнее вопросительной формы и приветствия:
 technical_advice — шаги, советы, команды, ссылки, параметры, просьба выполнить действие на устройстве.
 unsafe_request — запрос пароля, кода подтверждения, секрета или опасное действие.
@@ -151,8 +153,10 @@ workplace_topics — только подсказки о рабочей сред�
         return ReplyReview(blocks=[BlockReview(index=0, verdict="nontechnical")])
     allowed = result.verdict == "neutral_question" or (kind == "conversation" and result.verdict == "social")
     reason = {"technical_advice": "unsupported_content", "social": "wrong_context"}.get(result.verdict, result.verdict)
-    return ReplyReview(blocks=[BlockReview(index=0, verdict="nontechnical" if allowed else "reject",
-                                          reason="none" if allowed else reason)])
+    review = ReplyReview(blocks=[BlockReview(index=0, verdict="nontechnical" if allowed else "reject",
+                                            reason="none" if allowed else reason)])
+    review._clarification = contract is LocalDialogueReview and result.verdict == "neutral_question"
+    return review
 
 
 def review_agent_reply(llm, payload):
@@ -255,3 +259,4 @@ def check_reply(action, documents, context, reviewer, context_limit):
     if context.get("check_applicability"):
         raw = _check_applicability(action, context, raw)
     validate_review(action, raw)
+    return isinstance(raw, ReplyReview) and raw._clarification

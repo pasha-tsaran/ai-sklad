@@ -37,6 +37,89 @@ def ask(text):
 OK = {"verdict": "neutral_question"}
 
 
+def test_reviewed_question_labelled_social_enters_diagnosis():
+    goal = "Не открывается программа"
+    text = "Я могу помочь. О какой программе идёт речь?"
+    turn, _ = exercise(goal, [{"decision": "conversation", "text": text}, OK])
+    assert turn.agent_kind == "clarification"
+    agent = turn.flow["agent"]
+    assert agent["memory"]["goal"] == goal and agent["memory"]["expected_reply"] == text
+    assert len(agent["clarifications"]) == 1
+    next_turn, calls = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "current"}, ask("Что видно на экране?"), OK], turn.flow)
+    assert calls[1][1]["context"]["ask_observation"]
+    assert len(next_turn.flow["agent"]["clarifications"]) == 2
+
+
+def test_reclassification_cannot_bypass_repeat_limits():
+    text = "О какой программе идёт речь?"
+    first, _ = exercise("Не открывается программа", [ask(text), OK])
+    second, _ = exercise("Не помню название", [
+        {"relation": "current"}, {"decision": "conversation", "text": text}, OK,
+        ask("Что видно на экране?"), OK], first.flow)
+    assert second.blocks == [("Что видно на экране?", None)]
+
+
+def rejected_procedure():
+    return [
+        {"decision": "search_knowledge", "text": "панель Альфа"},
+        {"action": "read_instruction", "file_id": "doc1"},
+        {"action": "reply", "kind": "instruction", "blocks": [
+            {"text": "Измените параметры панели.", "references": [
+                {"file_id": "doc1", "quote": "1. Выберите панель Альфа."}]}]},
+        {"applicability": "common", "user_quotes": [],
+         "blocks": [{"index": 0, "verdict": "reject", "reason": "unsupported_content"}]},
+    ]
+
+
+def test_repair_selects_exact_source_lines_then_reviews_again():
+    turn, calls = exercise("Выбрать панель Альфа", [
+        *rejected_procedure(), {"steps": [{"lines": [1, 3], "images": [1]}]},
+        {"applicability": "common", "user_quotes": [], "blocks": [{"index": 0, "verdict": "grounded"}]},
+    ], knowledge=Sources([approved()]))
+    assert [schema["title"] for schema, _ in calls[-2:]] == ["SourceSelectionRepair", "InstructionReview"]
+    assert turn.agent_kind == "instruction" and turn.agent_documents
+    block = calls[-1][1]["proposed"]["blocks"][0]
+    assert block["text"] == "\n".join(ref["quote"] for ref in block["references"])
+    assert "Измените" not in block["text"] and len(turn.blocks) == 2
+
+
+@pytest.mark.parametrize("lines,images", [([99], []), ([3, 1], []), ([3], [99]), ([3, 3], []), ([True], [])])
+def test_invalid_selection_cannot_reach_user(lines, images):
+    turn, calls = exercise("Выбрать панель Альфа", [
+        *rejected_procedure(), {"steps": [{"lines": lines, "images": images}]},
+        {"action": "reply", "kind": "clarification", "blocks": [{"text": "Какая панель видна?"}]}, OK,
+    ], knowledge=Sources([approved()]))
+    assert calls[5][0]["title"] == "AgentAction"
+    assert turn.agent_kind == "clarification" and not turn.agent_documents
+
+
+def test_extract_cannot_override_failed_review_or_trigger_loop():
+    turn, calls = exercise("Выбрать панель Альфа", [
+        *rejected_procedure(), {"steps": [{"lines": [3], "images": []}]}, rejected_procedure()[-1],
+        *rejected_procedure()[-2:],
+    ], knowledge=Sources([approved()]))
+    assert turn.action == "REPLY" and not turn.agent_documents
+    assert [s["title"] for s, _ in calls].count("SourceSelectionRepair") == 1
+
+
+def test_quality_review_excludes_previous_task_after_switch():
+    turn, _ = exercise("Не открывается программа", [ask("Какая программа?"), OK])
+    turn.flow["agent"]["start_sequence"] = 3
+    history = [{"sequence": 1, "role": "user", "content": "Другая тема"},
+               {"sequence": 2, "role": "assistant", "content": "Какая модель?"},
+               {"sequence": 3, "role": "user", "content": "Не открывается программа"},
+               {"sequence": 4, "role": "assistant", "content": "Какая программа?"}]
+
+    class Judge:
+        def _request(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            assert [row["text"] for row in data["recent"]] == ["Не открывается программа", "Какая программа?"]
+            return '{"verdict":"useful"}'
+
+    assert runner.judge(Judge(), history, "Не знаю", "Что видно на экране?", turn) == "useful"
+
+
 @pytest.mark.parametrize("goal,unknown", [
     ("Настроить рабочую почту", "Я не разбираюсь в компьютерах"),
     ("Подключить терминал", "Не знаю, что это значит"),
