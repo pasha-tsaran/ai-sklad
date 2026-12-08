@@ -106,6 +106,53 @@ def test_handoff_cannot_hide_behind_social_review():
     assert turn.agent_kind == "clarification"
 
 
+def test_unclear_after_difficulty_can_solve_a_complete_request_in_isolation():
+    first, _ = exercise("Нужно настроить программу", [ask("Как она называется?"), OK])
+    second, calls = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "unclear"}, ask("Что написано вверху окна?"), OK], first.flow)
+    assert "task_relation" not in calls[1][1]["context"]
+    goal = "Хочу выбрать панель Альфа в настройках"
+    source = Sources([approved()])
+    third, calls = exercise(goal, [
+        {"relation": "unclear"}, {"decision": "search_knowledge", "text": "Выбрать панель Альфа"},
+        {"action": "read_instruction", "file_id": "doc1"},
+        {"action": "reply", "kind": "instruction", "blocks": [{"text": "1. Выберите панель Альфа."}]},
+        {"applicability": "confirmed", "user_quotes": [goal], "blocks": [{"index": 0, "verdict": "grounded"}]},
+    ], second.flow, [{"role": "user", "sequence": 1, "content": "Старая тема"}], source)
+    assert third.agent_kind == "instruction" and third.agent_documents
+    assert source.searches == ["Выбрать панель Альфа"]
+    assert calls[1][1]["memory"]["goal"] == ""
+    assert calls[1][1]["context"]["short_term"]["messages"] == []
+    assert "Старая тема" not in json.dumps(calls[1:], ensure_ascii=False)
+
+
+def test_incomplete_independent_probe_never_starts_search_or_delivers_unreviewed_text():
+    first, _ = exercise("Не работает приложение", [ask("Что на экране?"), OK])
+    source = Sources()
+    turn, calls = exercise("А как с этим?", [
+        {"relation": "unclear"}, ask("Черновик?"), ask("Это про ту же программу?"), OK],
+        first.flow, knowledge=source)
+    assert not source.searches and turn.blocks == [("Это про ту же программу?", None)]
+    assert calls[2][1]["clarify_only"]
+    assert turn.flow["agent"]["memory"]["goal"] == "Не работает приложение"
+
+
+@pytest.mark.parametrize("bad", ["На каком устройстве и в какой программе проблема?",
+                                 "Какая модель устройства и что не работает?"])
+def test_two_facts_under_one_question_mark_are_repaired(bad):
+    turn, calls = exercise("Не работает устройство", [ask(bad), ask("Что видно на экране?"), OK])
+    assert calls[1][1]["rejected_text"] == bad
+    assert turn.blocks == [("Что видно на экране?", None)]
+
+
+def test_repeating_a_pair_of_choices_after_confusion_requires_new_observation():
+    first, _ = exercise("Не открывается программа", [ask("У вас компьютер или телефон?"), OK])
+    turn, calls = exercise("Я не разбираюсь в компьютерах", [
+        {"relation": "unclear"}, ask("Вы говорите о компьютере или телефоне?"),
+        ask("Что вы видите на экране?"), OK], first.flow)
+    assert turn.blocks == [("Что вы видите на экране?", None)]
+
+
 def test_new_subject_clears_difficulty_and_old_question():
     first, _ = exercise("Я новичок, нужна помощь с принтером", [ask("Что видно на экране?"), OK])
     assert first.flow["agent"]["plain_language"]

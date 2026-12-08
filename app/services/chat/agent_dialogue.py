@@ -28,6 +28,28 @@ _PLAIN_LANGUAGE = re.compile(
     r"(?:объясни\w*|скажи\w*|можно) (?:по)?проще|простыми словами|я нович\w*)\b", re.I)
 
 
+def _difficulty_only(message):
+    return is_unknown_answer(message) or bool(re.fullmatch(
+        r"(?:я )?" + _PLAIN_LANGUAGE.pattern + r"(?: в \w+)?(?: пожалуйста)?", normalized_query(message)))
+
+
+def _question_problem(previous, draft, observation):
+    """Catch compound requests and re-use of the same pair of choices after confusion."""
+    text = normalized_query(draft)
+    if re.search(r"\b(?:как\w*|где|что|когда|кто|сколько|чем|насколько)\b.+?\bи "
+                 r"(?:(?:в|на|при|с|из|у) )?(?:как\w*|где|что|когда|кто|сколько|чем)\b", text):
+        return "multiple_questions"
+    if observation and previous:
+        def choices(value):
+            pairs = re.findall(r"\b(\w{3,}) (?:или|либо) (\w{3,})\b", normalized_query(value))
+            return {frozenset(re.sub(r"(?<=[а-я])(?:ом|ем|е|а|у|ы|и)$", "", word) for word in pair)
+                    for pair in pairs}
+
+        if choices(previous) & choices(draft):
+            return "same_choices"
+    return None
+
+
 def _adapt_local(context, message, memory, saved, knowledge):
     """A preference is scoped to the task. It is never evidence about a device."""
     from app.services.chat.talk_dialogue import _simple_social
@@ -42,9 +64,7 @@ def _adapt_local(context, message, memory, saved, knowledge):
     if previous:
         context["previous_question"] = memory["expected_reply"]
     # Do not discard useful details in a mixed reply or intercept requests for a person.
-    difficulty_only = unknown or re.fullmatch(
-        r"(?:я )?" + _PLAIN_LANGUAGE.pattern + r"(?: в \w+)?(?: пожалуйста)?", text)
-    if (difficulty_only and previous and context["clarifications_left"] and not requests_support_form(message)
+    if (_difficulty_only(message) and previous and context["clarifications_left"] and not requests_support_form(message)
             and not saved.get("sources")):
         context["ask_observation"] = True
     hints = getattr(knowledge, "workplace_hints", None)
@@ -556,6 +576,29 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 relation = "new"
             else:
                 return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
+    pending_search = None
+    isolated_calls = 0
+    if (local and not guided and relation == "unclear" and saved.get("clarifications")
+            and not saved.get("sources") and not continuing_steps):
+        if _difficulty_only(message):
+            relation = "current"
+            event("talk.local_difficulty_followup")
+        elif direct_intent(message) is None and settings.talk_agent_max_calls >= 4:
+            # Test whether the latest request makes sense on its own. Never carry over
+            # an earlier source, answer, or model assumption into an independent search.
+            isolated_calls = 1
+            try:
+                probe = AgentAction.model_validate(llm.agent_action({
+                    "message": message, "intake": True, "standalone_check": True,
+                    "memory": TaskMemory().model_dump(), "tool_results": [],
+                    "context": {"short_term": {"messages": []}, "clarifications_left": MAX_CLARIFICATIONS,
+                                "allow_handoff": False},
+                }))
+                if probe.action == "search_knowledge" and probe.query.strip():
+                    relation, pending_search = "new", probe.query.strip()
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+                event("talk.local_standalone_failed")
+            event("talk.local_standalone_check", ready=bool(pending_search))
     if relation == "unclear" and not local:
         return Turn("REPLY", [("Это продолжение предыдущего вопроса или новая задача? Уточните, пожалуйста.", None)],
                     flow=copy.deepcopy(flow))
@@ -641,10 +684,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     knowledge_failed = bool(initial_result and (first is None or first.get("search_degraded")))
     verified_search = first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
-    model_calls = 0
+    model_calls = isolated_calls
     call_limit = min(settings.talk_agent_max_calls, 8) if guided else settings.talk_agent_max_calls
     invalid_actions = 0
-    pending_search = None
     last_reply_error = None
 
     def review_reply(review_payload):
@@ -801,6 +843,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     if (len(action.blocks) != 1 or action.blocks[0].text.count("?") > 1
                             or question_key(action.blocks[0].text) in asked):
                         raise ValueError("RephraseClarification")
+                    if not guided:
+                        issue = _question_problem(agent_context.get("previous_question"), action.blocks[0].text,
+                                                  agent_context.get("ask_observation"))
+                        if issue:
+                            event("talk.local_question_rejected", reason=issue)
+                            raise ValueError("RephraseClarification")
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
                     _attach_exact_evidence(action, complete)

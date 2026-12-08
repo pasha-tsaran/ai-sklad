@@ -68,7 +68,9 @@ def judge(llm, history, question, answer, turn):
 useful только если ответ помогает в текущей задаче. Для уточнения нужен один понятный
 вопрос, от которого зависит дальнейшее решение. Повтор смысла без нового способа —
 repeat, просьба подтвердить известное — unneeded_confirmation. Учитывай смену темы,
-понимание терминов и преждевременную передачу специалисту. Технические действия должны
+понимание терминов и преждевременную передачу специалисту. Два независимых вопроса
+под одним знаком вопроса — too_complex. Повтор части непонятного выбора — repeat.
+Необоснованный вывод о системе по внешнему виду — unsupported. Технические действия должны
 соответствовать источнику и условиям пользователя. Если фрагмента не хватает для проверки
 шагов, выбери insufficient_evidence. Не требуй источника для уточнений."""
     return Quality.model_validate_json(llm._request(
@@ -87,6 +89,14 @@ class Trace(logging.Handler):
         fields = getattr(record, "fields", {})
         if record.msg == "llm.instruction_response":
             self.events.append(fields.get("response_schema"))
+        elif record.msg == "talk.agent_task_relation":
+            self.events.append("relation:" + fields["relation"])
+        elif record.msg == "talk.local_standalone_check":
+            self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
+        elif record.msg == "talk.local_question_rejected":
+            self.events.append(fields["reason"])
+        elif record.msg == "talk.agent_review_rejected":
+            self.events.extend(row["reason"] for row in fields["feedback"])
         elif record.msg in {"talk.agent_action_rejected", "talk.agent_exhausted", "talk.model_request_failed"}:
             self.events.append(fields.get("error_code"))
 
