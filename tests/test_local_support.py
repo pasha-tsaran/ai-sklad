@@ -193,6 +193,61 @@ def test_model_chooses_search_and_validates_exact_step():
     assert calls[-1][1]["proposed"]["blocks"][0]["references"][0]["quote"] == step
 
 
+def compact_source():
+    source = Sources([approved(count=2)])
+    source.quick_candidates = lambda query: {**source.search_candidates(query), "search_method": "local_cards"}
+    return source
+
+
+def test_compact_decision_binds_original_lines_and_sends_shared_photo_once():
+    source = compact_source()
+    message = "Как выбрать панели Альфа и Бета?"
+    turn, calls = exercise(message, [
+        {"action": "read_instruction", "document": 1, "text": ""},
+        {"action": "instruction", "steps": [{"lines": [1, 2], "images": [1]}, {"lines": [3], "images": [1, 2]}],
+         "text": "Текст модели не является доказательством."},
+        {"applicability": "confirmed", "user_quotes": [message],
+         "blocks": [{"index": i, "verdict": "grounded"} for i in range(2)]},
+    ], knowledge=source)
+    assert [c[0]["title"] for c in calls] == ["CardDecision", "DocumentDecision", "InstructionReview"]
+    assert turn.agent_kind == "instruction" and len(source.checks) == 1
+    assert [pic for _, pic in turn.blocks if pic] == list(source.documents[0].illustrations.values())
+    assert "Текст модели" not in str(turn.blocks)
+    assert calls[2][1]["proposed"]["blocks"][1]["references"][0]["quote"] == "2. Выберите панель Бета."
+
+
+@pytest.mark.parametrize("steps", [
+    [{"lines": [99], "images": []}], [{"lines": [2, 1], "images": []}],
+    [{"lines": [2], "images": [99]}], [{"lines": [1, 1], "images": []}],
+])
+def test_invalid_compact_decision_never_delivers_unverified_advice(steps):
+    source = compact_source()
+    bad = {"action": "instruction", "text": "", "steps": steps}
+    turn, _ = exercise("Выбрать панель", [{"action": "read_instruction", "document": 1, "text": ""},
+                                        bad, bad], knowledge=source)
+    assert turn.action == "REPLY" and not turn.agent_documents and not source.checks
+
+
+def test_compact_decision_can_clarify_without_reading():
+    source = compact_source()
+    turn, _ = exercise("Пропала панель", [
+        {"action": "clarification", "document": 0, "text": "В каком окне была панель?"}, OK,
+    ], knowledge=source)
+    assert turn.agent_kind == "clarification" and not source.reads
+
+
+def test_first_step_cannot_repeat_a_reported_blocker():
+    source = compact_source()
+    source.documents[0].document["content"] = "1. Откройте приложение и проверьте параметры."
+    turn, calls = exercise("Не могу открыть приложение", [
+        {"action": "read_instruction", "document": 1, "text": ""},
+        {"action": "instruction", "text": "", "steps": [{"lines": [1], "images": []}]},
+        ask("Что видно при попытке запуска?"), OK,
+    ], knowledge=source)
+    assert calls[2][1]["previous_error"] == "BlockedFirstStep"
+    assert turn.agent_kind == "clarification" and not turn.agent_documents
+
+
 def test_local_cards_precede_model_and_allow_direct_read_with_full_review():
     source = Sources([approved()])
     source.quick_candidates = source.search_candidates

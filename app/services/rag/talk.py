@@ -673,6 +673,10 @@ class TalkKnowledge:
                             condition = max((part["text"] for part in conditions if part["text"] != excerpt),
                                             key=lambda t: len(terms & _terms(t)), default="")
                             description["excerpt"] = _redact(excerpt)[:220]
+                            purpose = entry.card.get("purpose", [])
+                            if len(purpose) > 1 and purpose[0]["text"].strip("# :").casefold() in {
+                                    "назначение", "область применения"} and purpose[1]["text"] != excerpt:
+                                description["purpose"] = _redact(purpose[1]["text"])[:200]
                             if condition:
                                 description["condition_excerpt"] = _redact(condition)[:140]
                         candidates.append({"file_id": key, "title": _redact(files[key]["filename"])[:140],

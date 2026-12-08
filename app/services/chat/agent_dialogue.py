@@ -14,7 +14,7 @@ from app.services.chat.task_card import filter_memory, obsolete, returning, snap
 from app.services.chat.policies import direct_intent, requests_support_form, resolution_feedback
 from app.services.chat.talk_feedback import diagnosis_key, question_key, reorder_candidates, source_key
 from app.services.chat.task_state import is_unknown_answer, starts_new_task
-from app.services.llm.support_agent import AgentAction, Reference, TaskMemory
+from app.services.llm.support_agent import AgentAction, Reference, TaskMemory, _blocked_first_step
 from app.services.llm.context_budget import ContextBudgetExceeded
 from app.services.nextcloud.interruption import is_resume_request
 from app.services.rag.query import normalized_query, source_compatible
@@ -922,6 +922,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     _validate_question(action, asked, guided, paused)
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
+                    if action.blocks and _blocked_first_step(message, action.blocks[0].text):
+                        raise ValueError("BlockedFirstStep")
                     _attach_exact_evidence(action, complete)
                 has_sources = first and (first["candidates"] or first.get("other_titles"))
                 if not adaptive and action.kind == "conversation" and (continuing_steps or has_sources) and not paused:
@@ -974,7 +976,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "InvalidReplyReview" if isinstance(error, ValidationError) else str(error))
             knowledge_failed |= isinstance(error, KnowledgeUnavailable)
             failure = code if code.isascii() and code.isalnum() and len(code) <= 100 else type(error).__name__
-            discard = local and (failure in {"ClarifyBeforeInstruction", "ClarificationLimit",
+            discard = local and (failure in {"ClarifyBeforeInstruction", "ClarificationLimit", "BlockedFirstStep",
                                              "ReplyReviewContextBudget", "DocumentExceedsContextBudget"}
                                  or (guided and failure == "RephraseClarification"))
             if discard:
@@ -1001,6 +1003,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     "error_code": failure, "kind": action.kind,
                     "blocks": [] if needs_question or discard else [block.model_dump() for block in action.blocks],
                 }
+                if adaptive and failure == "BlockedFirstStep":
+                    payload["reply_repair"]["feedback"] = [
+                        {"reason": "Первое действие не удаётся. Спроси, что человек видит при этой попытке."}]
                 if adaptive and failure == "RephraseClarification":
                     payload["reply_repair"]["rejected_text"] = _redact(action.blocks[0].text)[:1000] if action.blocks else ""
                     payload["reply_repair"]["feedback"] = [{"index": 0, "reason": "RephraseClarification"}]
