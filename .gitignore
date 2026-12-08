@@ -1,4 +1,7 @@
 .env
+# Private instruction originals, working copies and local audits
+Инструкция-AI/
+Инструкция-AI-*/
 .env.*
 !.env.example
 ai-support-deploy.tar.gz
