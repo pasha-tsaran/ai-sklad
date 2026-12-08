@@ -2,7 +2,20 @@ import json
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import pytest
+
 from scripts import audit_talk_instructions as audit
+
+
+def test_benchmark_scores_missing_results_and_rejects_ambiguous_labels():
+    files = {"a": {"filename": "Аудио.docx"}}
+    entry = SimpleNamespace(card={"title": "Гарнитура"}, content="Микрофон")
+    cases = [{"query": q, "filename": "Аудио.docx"} for q in ("Микрофон", "Дисплей")]
+    score = audit.benchmark(files, {"a": entry, "other": entry}, cases)
+    assert score["top1"] == score["top3"] == 1 and score["ranks"] == [1, None]
+    assert "Аудио" not in str(score)
+    with pytest.raises(ValueError):
+        audit.benchmark({**files, "b": files["a"]}, {}, cases)
 
 
 def test_audit_scopes_entries_and_protects_names():
