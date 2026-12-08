@@ -316,11 +316,58 @@ def _approved_scanner_light(message, goal, named, knowledge, candidates, boundar
     return turn
 
 
-def _read_page(file_id, offset, approved, feedback, *, whole=False):
+def _focus_original(approved, message):
+    """Narrow only source-declared alternatives with an explicit, unambiguous selection."""
+    from dataclasses import replace
+
+    from app.services.rag.catalog import instruction_sections
+
+    original = approved.document
+    if len(original["content"]) <= PAGE_CHARS:
+        return approved
+    sections = instruction_sections(original)
+    choices = [s for s in sections if s.get("exclusive_choice_section_id") == s["id"]]
+    if len(choices) < 2 or len({s["exclusive_set_id"] for s in choices}) != 1:
+        return approved
+    text = normalized_query(message)
+    if re.search(r"\b(?:не|нет|кроме|без|или|либо)\b", text):
+        return approved
+    matches = []
+    for section in choices:
+        label = re.sub(r"^#+\s*", "", section["text"])
+        name = normalized_query(re.sub(r"^\S+\s*№?\s*\d+\W*", "", label))
+        if len(name) >= 3 and f" {name} " in f" {text} ":
+            matches.append(section["group_id"])
+    if len(matches) != 1 or any(s.get("scope_ambiguous") for s in sections):
+        return approved
+    excluded = {s["group_id"] for s in choices} - set(matches)
+    # An unclosed last alternative may contain a common closing check or warning.
+    if sections[-1]["group_id"] in excluded:
+        return approved
+    kept = [s for s in sections if s["group_id"] not in excluded
+            or s["kind"] in {"WARNING", "PREREQUISITE"} or s["is_heading"]]
+    if len(kept) == len(sections):
+        return approved
+    pictures = {n for s in kept for n in s["image_numbers"]}
+    if set(approved.illustrations) - {n for s in sections for n in s["image_numbers"]}:
+        return approved
+    view = {"source": original["source"], "status": original.get("status", "ready"), "focused": True,
+            "content": "\n\n".join(s["text"] for s in kept),
+            "images": [i for i in original.get("images", []) if i["number"] in pictures]}
+    event("talk.focused_original", total=len(sections), retained=len(kept))
+    return replace(approved, document=view,
+                   illustrations={n: v for n, v in approved.illustrations.items() if n in pictures})
+
+
+def _read_page(file_id, offset, approved, feedback, *, whole=False, paragraphs=False):
     content = approved.document["content"]
     if offset >= len(content):
         raise ValueError("ReadAtNextOffset")
     end = len(content) if whole else min(len(content), offset + PAGE_CHARS)
+    if paragraphs and end < len(content):
+        boundary = content.rfind("\n", offset + PAGE_CHARS // 2, end)
+        if boundary >= 0:
+            end = boundary + 1
     source = approved.document["source"]
     result = {"source": source, "content": content[offset:end], "offset": offset, "next_offset": end,
               "complete": end == len(content), "images": [
@@ -328,6 +375,8 @@ def _read_page(file_id, offset, approved, feedback, *, whole=False):
               ] if offset == 0 else []}
     if offset == 0 and (votes := feedback.get(source_key(source))):
         result["feedback"] = votes
+    if approved.document.get("focused"):
+        result["selected_method_only"] = True
     return {"tool": "read_instruction", "file_id": file_id, "result": result}
 
 
@@ -833,6 +882,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if action.file_id not in loaded:
                     reader = getattr(knowledge, "read_for_agent", None) if adaptive else None
                     loaded[action.file_id] = (reader or knowledge.read)(action.file_id)
+                    if adaptive:
+                        loaded[action.file_id] = _focus_original(loaded[action.file_id], message)
                 approved = loaded[action.file_id]
                 expected = ranges.get(action.file_id, 0)
                 if expected == len(approved.document["content"]) and expected:
@@ -847,7 +898,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                     if not searches and (not identity or not any(
                             source_key(item) == identity for item in saved.get("sources", []))):
                         raise KnowledgeUnavailable("InstructionChangedBeforeReply")
-                record = _read_page(action.file_id, action.offset, approved, feedback, whole=guided)
+                record = _read_page(action.file_id, action.offset, approved, feedback, whole=guided,
+                                    paragraphs=adaptive)
                 if len(json.dumps(payload, ensure_ascii=False)) + len(json.dumps(record, ensure_ascii=False)) > limit:
                     raise ValueError("DocumentExceedsContextBudget")
                 ranges[action.file_id] = record["result"]["next_offset"]

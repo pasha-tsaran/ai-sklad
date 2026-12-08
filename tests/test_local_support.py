@@ -154,6 +154,29 @@ def test_review_forces_a_different_question(verdict):
     assert "search_knowledge" in calls[2][0]["properties"]["decision"]["enum"]
 
 
+def test_long_explicit_alternatives_keep_guards_and_exclude_unselected_steps():
+    from app.services.chat.agent_dialogue import _focus_original
+
+    doc = approved(count=1)
+    doc.document["content"] = "\n".join([
+        "Выберите один из следующих способов.", "### Способ 1. Панель Альфа",
+        "Порядок действий для первой панели.", "### Способ 2. Панель Бета",
+        "Другая процедура. " * 800, "Внимание: не прерывайте работу.", "## Проверка", "Общий итог.",
+    ])
+    doc.document["images"] = []
+    doc.illustrations.clear()
+    focused = _focus_original(doc, "У меня панель Альфа")
+    assert focused is not doc and focused.candidate is doc.candidate
+    assert "Другая процедура" not in focused.document["content"]
+    assert "Внимание" in focused.document["content"] and "Порядок действий" in focused.document["content"]
+    assert "Другая процедура" in doc.document["content"]
+    assert "Общий итог" in focused.document["content"]
+    for ambiguous in ("Не панель Альфа", "Панель Альфа или панель Бета", "Панель"):
+        assert _focus_original(doc, ambiguous) is doc
+    doc.document["content"] = doc.document["content"].split("## Проверка")[0]
+    assert _focus_original(doc, "Панель Альфа") is doc
+
+
 def test_model_chooses_search_and_validates_exact_step():
     doc = approved()
     step = "1. Выберите панель Альфа."
