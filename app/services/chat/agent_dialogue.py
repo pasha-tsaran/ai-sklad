@@ -616,7 +616,79 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
             clarify.action = "AGENT_REPLY"
             return clarify
     has_active_task = memory["goal"] or memory["expected_reply"] or saved.get("sources") or flow.get("source")
-    if (relation == "current" and not restoring and not mail_answer and not label_reply and not (pending_device and search_message != message)
+    engine = getattr(settings, "talk_dialogue_engine", "")
+    v2 = local and not guided and engine in {"local_v2", "local_v3"}
+    v3 = v2 and engine == "local_v3"
+    selected = ""
+
+    def offer_specialist():
+        # Closing this menu must return to the same agent, never to legacy document retrieval.
+        goal = _redact(message)[:500] or memory["goal"]
+        return Turn("SPECIALIST_REQUIRED", flow={"query": goal, "agent": {
+            "version": 1, "memory": TaskMemory(goal=goal).model_dump(), "sources": [],
+            "start_sequence": boundary or next_sequence, "case": case,
+        }})
+
+    if v2:
+        from app.services.chat import local_v2
+        from app.services.chat.talk_feedback import failed_followup
+
+        try:
+            reset = relation == "new" or not has_active_task
+            selected = "" if relation == "new" else local_v2.selection(message, saved, knowledge)
+            if selected is None:
+                refreshed = local_v2.catalogue_turn(knowledge, saved["case"], "", sequence, saved)
+                if refreshed:
+                    return refreshed
+                return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
+            if selected:
+                plan = local_v2.Plan(link="related", intent="detail", query=selected, stage="specific")
+            elif (not reset and saved.get("sources") and
+                  failed_followup(message, awaiting=context.get("agent_awaiting_outcome", False))):
+                plan = local_v2.Plan(link="related", intent="failed", query="")
+            else:
+                plan = llm.plan_turn({
+                    "goal": "" if reset else memory["goal"],
+                    "reports": [] if reset else saved.get("case", {}).get("reports", []),
+                    "last_question": "" if reset else memory["expected_reply"],
+                    "message": _redact(message)[:1200],
+                })
+                plan.intent = local_v2.refine(plan, message)
+                if v3 and local_v2.should_consult_catalogue(message, plan):
+                    if plan.intent == "difficulty":
+                        plan.intent = "detail"
+                    plan.stage = "specific"
+                if _difficulty_only(message):
+                    plan.intent = "difficulty"
+                if not reset and not restoring and local_v2.classify(plan):
+                    relation = "new"
+            case = local_v2.advance(saved, message, plan, reset=relation == "new", v3=v3)
+            if v3:
+                prior = {} if relation == "new" else saved.get("case", {})
+                removed = set(prior.get("reports", [])) - set(case["reports"])
+                superseded = list(prior.get("superseded", []))
+                if plan.intent == "correction":
+                    superseded.extend(question_key(r) for r in sorted(removed))
+                    if memory["goal"] in removed:
+                        memory["goal"] = case["reports"][0] if case["reports"] else _redact(message)[:500]
+                    memory["facts"] = [fact for fact in memory["facts"]
+                                       if not any(fact in report for report in removed)]
+                    memory.update(current_step="", next_step="", expected_reply="")
+                    saved["sources"] = []
+                    flow = {**flow, "agent": saved}
+                    flow.pop("source", None)
+                case["superseded"] = [k for k in superseded if k != question_key(message)][-12:]
+            event("talk.local_plan", intent=plan.intent, link=plan.link, stage=plan.stage)
+            if plan.intent == "catalogue":
+                subject = local_v2.catalogue_subject(message, "" if reset else memory["goal"], plan.query)
+                menu = local_v2.catalogue_turn(knowledge, case, subject,
+                                               sequence, {} if reset else saved)
+                if menu:
+                    return menu
+        except (httpx.HTTPError, ValueError, KnowledgeUnavailable, KeyError, TypeError, IndexError) as error:
+            event("talk.local_plan_failed", error_code=type(error).__name__)
+            return Turn("REPLY", [(MODEL_UNAVAILABLE, None)], flow=copy.deepcopy(flow))
+    if (not v2 and relation == "current" and not restoring and not mail_answer and not label_reply and not (pending_device and search_message != message)
             and not continuing_steps and callable(classify) and has_active_task):
         try:
             relation = classify(message, memory, recent[-4:])
@@ -699,8 +771,38 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         if snippets:
             agent_context["short_term"]["summary"] = snippets
     discover = getattr(knowledge, "quick_candidates", None)
+    if v2:
+        if v3 and case["superseded"]:
+            history = agent_context.get("short_term", {})
+            history["messages"] = [r for r in history.get("messages", [])
+                                   if question_key(r.get("content", "")) not in case["superseded"]]
+            history.pop("summary", None)
+        if plan.intent == "correction" and not v3:
+            memory["facts"] = []
+            memory["goal"] = _redact(message)[:500]
+        elif not memory["goal"]:
+            memory["goal"] = _redact(message)[:500]
+        if selected:
+            memory["goal"] = selected
+        agent_context.update(case=case, selected=selected, choices=[], handles=[],
+                             plain_language=agent_context["plain_language"] or case["simple"])
+        if v3 and plan.intent == "failed" and relation != "new":
+            agent_context["delivered_step"] = context.get("delivered_step", "")
+            agent_context["only_question"] = True
+        if (case["failures"] >= 2 or len(asked) >= 5) and plan.intent not in {"delegate", "catalogue"} and not selected:
+            paused = agent_context["pause_questions"] = agent_context["allow_handoff"] = True
+        if (v3 and not paused and not selected and plan.stage == "diagnose"
+                and plan.intent in {"request", "detail", "difficulty", "correction"}
+                and getattr(plan, "question", "").strip() and plan.field != "none"
+                and plan.field not in case["asked"][-3:]
+                and not (plan.intent == "difficulty" and plan.field in {"device", "application", "method"})):
+            agent_context["planned_question"] = {"text": plan.question.strip(), "field": plan.field}
     if (adaptive and callable(discover) and not needs_question and not pending_search and not legacy
-            and not saved.get("sources") and not continuing_steps and not _simple_social(message)
+            and "planned_question" not in agent_context
+            and (not v2 or ((plan.stage != "diagnose" or len(local_v2.title_terms(message)) >= 3)
+                            and plan.intent not in {"difficulty", "failed", "social"})
+                 or plan.intent == "delegate")
+            and (v2 or not saved.get("sources")) and not continuing_steps and not _simple_social(message)
             and not requests_support_form(message) and direct_intent(message) != "HUMAN"):
         # The current statement takes precedence. Earlier assistant guesses are never search terms.
         goal = memory.get("goal", "")
@@ -708,12 +810,25 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         if goal and goal != message:
             parts.append(goal)
         query = _redact(" ".join(parts)).strip()[:1000]
+        if v2:
+            query = selected or _redact(" ".join(dict.fromkeys([
+                plan.query, memory["goal"], *case["reports"][-2:]]))).strip()[:1000]
+            if v3 and not selected:
+                reports = case["reports"]
+                query = " ".join(dict.fromkeys([_redact(message)[:500], memory["goal"][:280],
+                                                *reversed(reports[-4:])])).strip()[:1000]
         if query:
             try:
                 result = reorder_candidates(discover(query), feedback)
                 event("talk.local_discovery", candidates=len(result["candidates"]),
-                      degraded=result.get("search_degraded", False))
-                if result["candidates"]:
+                      degraded=result.get("search_degraded", False), engine=engine,
+                      method=result.get("search_method", "unknown"))
+                if v2 and result.get("specialist"):
+                    if v3 and not paused and not selected and not case["questions"] and local_v2.weak_service_match(query):
+                        agent_context["only_question"] = True
+                    else:
+                        return offer_specialist()
+                elif result["candidates"]:
                     initial_result = {"tool": "search_knowledge", "query": query, "result": result, "initial": True}
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
                 event("talk.local_discovery_unavailable")
@@ -760,7 +875,7 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
     knowledge_failed = bool(initial_result and (first is None or first.get("search_degraded")))
     verified_search = not adaptive and first is not None and not first.get("search_degraded", False)
     tried_reformulation = False
-    model_calls = isolated_calls
+    model_calls = isolated_calls + int(v2 and not selected)
     call_limit = min(settings.talk_agent_max_calls, 8) if guided else settings.talk_agent_max_calls
     invalid_actions = 0
     last_reply_error = None
@@ -836,7 +951,9 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
         except ContextBudgetExceeded:
             failure = "ContextBudget"
             break
-        except (ValidationError, ValueError):
+        except (ValidationError, ValueError) as error:
+            if v2 and str(error) == "SpecialistRequired":
+                return offer_specialist()
             failure = "InvalidActionContract"
             event("talk.agent_action_rejected", action="decode", call=model_calls, error_code=failure)
             invalid_actions += 1
@@ -871,6 +988,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                         and not result["candidates"] and not result.get("other_titles")):
                     agent_context["allow_handoff"] = True
                 knowledge_failed |= bool(result.get("search_degraded", False))
+                if v2 and result.get("specialist"):
+                    return offer_specialist()
                 allowed.update(item["file_id"] for item in result["candidates"])
                 allowed.update(result.get("other_titles", {}))
                 payload["tool_results"].append({"tool": action.action, "query": action.query, "result": result})
@@ -882,6 +1001,15 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if action.file_id not in loaded:
                     reader = getattr(knowledge, "read_for_agent", None) if adaptive else None
                     loaded[action.file_id] = (reader or knowledge.read)(action.file_id)
+                    if v2:
+                        from app.services.rag.audience import reference, staff_only
+
+                        original = loaded[action.file_id].document
+                        if staff_only(original["source"]["filename"], original["content"][:800]):
+                            return offer_specialist()
+                        if reference(original["source"]["filename"]):
+                            from app.services.llm.manual import manual_excerpt
+                            loaded[action.file_id] = manual_excerpt(loaded[action.file_id], message)
                     if adaptive:
                         loaded[action.file_id] = _focus_original(loaded[action.file_id], message)
                 approved = loaded[action.file_id]
@@ -919,6 +1047,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 if local and action.kind != "instruction" and any(b.references or b.images for b in action.blocks):
                     raise ValueError("UseInstructionWithReferencesOrAskClarification")
                 if local and action.kind == "clarification":
+                    if v2 and local_v2.repeated_or_complex(action, agent_context):
+                        raise ValueError("RephraseClarification")
                     _validate_question(action, asked, guided, paused)
                 complete = {key: doc for key, doc in loaded.items() if ranges.get(key) == len(doc.document["content"])}
                 if local and not guided and action.kind == "instruction":
@@ -953,6 +1083,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                               }, review_context_limit=limit)
                 if local:
                     if original_kind == "conversation" and action.kind == "clarification":
+                        if v2 and local_v2.repeated_or_complex(action, agent_context):
+                            raise ValueError("RephraseClarification")
                         _validate_question(action, asked, guided, paused)
                         event("talk.local_question_reclassified")
                     _remember_diagnosis(turn, action, saved, message, memory["goal"])
@@ -962,6 +1094,12 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                         event("talk.dialogue_progress", stalled_turns=state["stalled_turns"], paused=paused)
                     if agent_context.get("plain_language") and not action.new_task:
                         turn.flow["agent"]["plain_language"] = True
+                    if v2 and not action.new_task:
+                        if action.kind == "clarification":
+                            axis = agent_context.get("field", "none")
+                            case["asked"] = [*case["asked"], axis][-6:]
+                            case["questions"] = [*case["questions"], _redact(action.blocks[0].text)[:220]][-4:]
+                        turn.flow["agent"]["case"] = case
                     turn.flow["agent"]["start_sequence"] = boundary or next_sequence
                 if action.new_task or type(boundary) is int:
                     turn.flow["agent"]["start_sequence"] = max(next_sequence, boundary or 0) if action.new_task else boundary
@@ -980,6 +1118,8 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                                              "ReplyReviewContextBudget", "DocumentExceedsContextBudget"}
                                  or (guided and failure == "RephraseClarification"))
             if discard:
+                if v2:
+                    agent_context["only_question"] = True
                 # A different query may find a common procedure. Revoke the old evidence
                 # before letting the model reconsider. Never reuse a rejected draft.
                 if adaptive and not needs_question and failure in {"ClarifyBeforeInstruction", "ClarificationLimit"}:
@@ -997,6 +1137,19 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 from app.services.llm.reply_review import ReplyReviewRejected, UnprovenLiteral
 
                 last_reply_error = failure
+                if v2 and failure in {"RephraseClarification", "ClarifyBeforeInstruction",
+                                      "IncompleteReplyReview", "InvalidReplyReview", "ReplyReviewRejected"}:
+                    agent_context["only_question"] = True
+                    if (not v3 and (action.kind == "clarification" and payload.get("reply_repair")
+                                    or plan.intent == "delegate" and action.kind == "instruction")):
+                        try:
+                            options = local_v2.catalogue_turn(knowledge, case, memory["goal"],
+                                                              boundary or next_sequence, saved)
+                            if options:
+                                return options
+                        except (httpx.HTTPError, KnowledgeUnavailable, ValueError):
+                            event("talk.catalogue_unavailable")
+                        paused = agent_context["pause_questions"] = agent_context["allow_handoff"] = True
                 # Keep only the latest draft, never its proposed memory or provider exception text.
                 # It is model input for repair, not conversation history and not delivery content.
                 payload["reply_repair"] = {
@@ -1031,6 +1184,15 @@ def _run_agent(message, flow, context, llm, knowledge, settings, *, force_new, r
                 signature = (failure, action.action, action.kind, normalized_query(action.query),
                              action.file_id, action.offset, tuple(b.model_dump_json() for b in action.blocks),
                              len(searches), tuple(ranges.items()))
+                if signature in rejected_actions and v3 and not agent_context.get("only_question"):
+                    # Change action instead of regenerating the same unsupported procedure.
+                    agent_context["only_question"] = True
+                    payload["tool_results"] = []
+                    loaded.clear()
+                    ranges.clear()
+                    allowed.clear()
+                    event("talk.v3_retry", reason="ask_after_duplicate")
+                    continue
                 if signature in rejected_actions:
                     event("talk.repeated_action_stopped", action=action.action, error_code=failure)
                     failure = "RepeatedAction"

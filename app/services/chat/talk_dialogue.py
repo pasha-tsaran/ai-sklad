@@ -44,7 +44,7 @@ from app.services.chat.support_followup import (
 from app.services.chat.task_state import (
     is_unknown_answer, remember_task_message, starts_new_task, task_evidence_authority, task_query, update_task_state,
 )
-from app.services.chat.talk_feedback import learned_feedback, question_key, split_agent_feedback
+from app.services.chat.talk_feedback import failed_followup, learned_feedback, question_key, split_agent_feedback
 from app.services.chat.turn_budget import turn_budget
 from app.services.rag.openwebui import save_snapshot
 from app.services.rag.query import _terms, normalized_query, printer_kinds, scanner_kinds
@@ -2101,6 +2101,9 @@ def _text_turn(message, flow, context, previous_pending, llm, knowledge, setting
         if not explicit_new_task:
             rating, question = split_agent_feedback(message, awaiting=context.get("agent_awaiting_outcome", False))
             can_rate = flow.get("agent") and flow.get("source")
+            if (can_rate and settings.talk_dialogue_engine in {"local_v2", "local_v3"} and settings.talk_prompt_mode == "local"
+                    and not settings.talk_guided and failed_followup(message, awaiting=context.get("agent_awaiting_outcome", False))):
+                question = None
             if rating and question:
                 turn = run_agent(question, flow, context, llm, knowledge, settings, force_new=True)
                 if can_rate:
@@ -2342,10 +2345,33 @@ def _claim(factory, settings, account_id):
                 ).order_by(Message.sequence.desc()).limit(1)).first()
                 awaiting = latest_bot == (prompt_id, "SENT")
             context["agent_awaiting_outcome"] = awaiting
+            if (settings.talk_dialogue_engine == "local_v3" and awaiting and flow.get("source")
+                    and failed_followup(inbox.content, awaiting=True)):
+                # Only a text block actually delivered in this room can locate the failed step.
+                attempt = _attempt(session, incident)
+                if attempt and attempt.evidence.get("talk_source") == flow["source"]:
+                    first = session.get(Message, attempt.message_id)
+                    sent = session.execute(select(Message.content, Delivery.provenance).join(
+                        Delivery, Delivery.message_id == Message.id
+                    ).where(Message.incident_id == incident.id, Message.sequence >= first.sequence,
+                            Message.role == "assistant", Message.content != "", Delivery.status == "SENT",
+                            Delivery.account_id == account.id, Delivery.room_token == room.room_token)
+                        .order_by(Message.sequence.desc()).limit(18))
+                    context["delivered_step"] = next((_redact(text)[:350] for text, source in sent
+                                                      if source == flow["source"]), "")
             _, question = split_agent_feedback(inbox.content, awaiting=awaiting) if flow.get("source") else (None, None)
+            if (question and settings.talk_dialogue_engine in {"local_v2", "local_v3"} and not settings.talk_guided
+                    and settings.talk_prompt_mode == "local" and failed_followup(inbox.content, awaiting=awaiting)):
+                question = None
             prior = flow.get("agent", {}) if settings.talk_prompt_mode == "local" and not question else {}
             context["agent_feedback"] = learned_feedback(
                 session, account.id, question or inbox.content, previous=prior.get("clarification_key"))
+            if settings.talk_dialogue_engine == "local_v3":
+                from app.services.chat.talk_feedback import related_successes
+
+                similar = related_successes(session, account.id, question or inbox.content,
+                                            min(settings.successful_retrieval_ttl_days, settings.memory_retention_days))
+                context["agent_feedback"] = {**similar, **context["agent_feedback"]}
         context["channel_profile"] = channel_profile(room, incident.id)
         offer = (room.profile or {}).get(SUPPORT_OFFER_KEY, {})
         if offered_message := offer.get("message_id"):
@@ -2497,6 +2523,13 @@ def _finish_agent(session, room, incident, turn, pending, claimed, llm, settings
         elif existing.status in {"WAITING_FEEDBACK", "UNASSESSED", "FAILED"}:
             pending = existing
             pending.status = "WAITING_FEEDBACK"
+        if settings.talk_dialogue_engine == "local_v3" and pending:
+            from app.services.chat.talk_feedback import solution_features
+
+            reports = turn.flow["agent"].get("case", {}).get("reports", [])
+            topics = solution_features(" ".join(reports) or claimed["message"], room.account_id)
+            pending.evidence = {**pending.evidence, "topics": topics,
+                                "agent_sources": [doc.document["source"] for doc in turn.agent_documents]}
         incident.state, incident.result = "WAITING_FEEDBACK", "ANSWER"
         # Only user-reported prose enters long-term resolution memory, never model-invented facts.
         if not incident.problem_type:
@@ -2513,6 +2546,24 @@ def _finish_agent(session, room, incident, turn, pending, claimed, llm, settings
         remember_resolution(session, incident, settings)
         room.flow = {}
     audit(session, incident.id, "talk.agent_reply", source_count=len(candidates), resolved=incident.state == "RESOLVED")
+
+
+def _obsolete_question(session, room, inbox, claimed, turn):
+    """A queued answer can overtake a draft. Keep both inputs, never record an unsent question."""
+    if (turn.action != "AGENT_REPLY" or turn.agent_kind != "clarification" or turn.agent_documents
+            or turn.agent_previous_feedback or turn.media_notice or claimed.get("media")
+            or claimed["previous"]["pending"] == FORM_ACTION or turn.cancelled_letter_question
+            or not claimed["flow"].get("agent", {}).get("clarifications")):
+        return False
+    following = session.scalar(select(TalkInbox).where(
+        TalkInbox.room_id == room.id, TalkInbox.sender_id == room.employee_id,
+        TalkInbox.remote_sequence > inbox.remote_sequence, TalkInbox.status == "PENDING",
+    ).order_by(TalkInbox.remote_sequence).limit(1))
+    if not following or following.media or not following.content.strip():
+        return False
+    return (0 <= (following.occurred_at - inbox.occurred_at).total_seconds() <= 12
+            and not starts_new_task(following.content) and not direct_intent(following.content)
+            and not requests_support_form(following.content))
 
 
 def _finish(factory, turn, claimed, llm, settings):
@@ -2545,6 +2596,12 @@ def _finish(factory, turn, claimed, llm, settings):
             Message.incident_id == incident.id,
         ))
         append_message(session, incident.id, "user", claimed["message"], "RECEIVED")
+        if (getattr(settings, "talk_dialogue_engine", "") in {"local_v2", "local_v3"}
+                and _obsolete_question(session, room, inbox, claimed, turn)):
+            incident.version += 1
+            inbox.status, inbox.error_code = "DONE", None
+            audit(session, incident.id, "talk.question_overtaken")
+            return True
         if turn.confirmed_computer:
             remember_computer(room, incident.id, turn.confirmed_computer)
         if turn.media_notice:
@@ -2699,8 +2756,9 @@ def _finish(factory, turn, claimed, llm, settings):
                     room.flow = _no_solution_flow({**(room.flow or {}), "excluded": excluded}, claimed["context"])
                     incident.state, incident.result, incident.escalation_reason = "DIAGNOSING", "NO_KNOWLEDGE", None
                     _deliver_unresolved(session, room, incident, NO_OTHER_SOLUTION)
-        elif turn.action == "HUMAN":
-            room.flow = _offer_escalation(session, incident, "USER_REQUEST", turn.flow or room.flow, claimed["context"])
+        elif turn.action in {"HUMAN", "SPECIALIST_REQUIRED"}:
+            reason = "USER_REQUEST" if turn.action == "HUMAN" else "SPECIALIST_REQUIRED"
+            room.flow = _offer_escalation(session, incident, reason, turn.flow or room.flow, claimed["context"])
         elif turn.action == "NO_KNOWLEDGE":
             previous = turn.flow or room.flow
             same_guide = pending is not None and previous.get("source") == pending.evidence.get("talk_source")
@@ -2827,7 +2885,7 @@ def process_one(factory, settings, llm, knowledge=None, *, account_id=None):
                                                "adopt_instruction_offer": "model_api",
                                                "interpret_understanding_reply": "model_api",
                                                "agent_action": "model_api", "review_agent_reply": "model_review",
-                                               "classify_task_relation": "model_route"})
+                                               "plan_turn": "model_route", "classify_task_relation": "model_route"})
         def select_source(payload):
             with _measure(metadata, "model_api"):
                 call = getattr(llm, "_call", None)

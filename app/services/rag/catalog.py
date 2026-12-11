@@ -10,9 +10,11 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta, timezone
+from threading import Lock
+from weakref import WeakKeyDictionary
 from zipfile import ZipFile
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
@@ -679,6 +681,10 @@ class DeferredPicture:
         return Illustration(self.filename, self.caption, self.content_type, data)
 
 
+_snapshots = WeakKeyDictionary()
+_snapshot_lock = Lock()
+
+
 class KnowledgeCatalog:
     def __init__(self, settings, factory):
         self.settings, self.factory = settings, factory
@@ -719,6 +725,27 @@ class KnowledgeCatalog:
 
     def discovery_entries(self, files):
         """Read only discovery fields. Older cards work before the first maintenance pass."""
+        if self.settings.talk_dialogue_engine != "local_v3" or not 0 < len(files) <= 512:
+            return self._read_discovery(files)
+        # One read-only snapshot per worker session factory. Always recheck live
+        # membership and database revisions. This cache cannot authorize delivery.
+        status = self._status(files)
+        version = (self.scope_hash, tuple(sorted(
+            (key, r.filename, r.knowledge_id, r.remote_revision, r.checked_at, r.source["sha256"])
+            for key, r in status.items())))
+        with _snapshot_lock:
+            previous = _snapshots.get(self.factory)
+            if previous and previous[0] == version:
+                return previous[1].copy()
+        entries = self._read_discovery(files)
+        if entries.keys() == status.keys() and all(
+                entry.card.get("vector_version") == 1 and entry.source == status[key].source
+                for key, entry in entries.items()):
+            with _snapshot_lock:
+                _snapshots[self.factory] = (version, entries.copy())
+        return entries
+
+    def _read_discovery(self, files):
         k = KnowledgeIndex
         with self.factory() as session:
             rows = session.scalars(select(k).options(load_only(
@@ -733,14 +760,24 @@ class KnowledgeCatalog:
     def _upgrade_cards(self, files):
         # Upgrade the derived JSON only. No parser migration or image rewrite.
         k = KnowledgeIndex
+        needs_update = k.card["lexical_version"].as_integer().is_(None)
+        v3 = self.settings.talk_dialogue_engine == "local_v3"
+        if v3:
+            needs_update = or_(needs_update, k.card["vector_version"].as_integer().is_distinct_from(1))
         with self.factory() as session, session.begin():
             rows = session.scalars(select(k).options(load_only(
                 k.file_id, k.filename, k.knowledge_id, k.card, k.content, k.sections, k.remote_revision,
             )).where(k.scope_hash == self.scope_hash, k.active.is_(True), k.parser_version == PARSER_VERSION,
-                     k.error_code.is_(None), k.card["lexical_version"].as_integer().is_(None)).with_for_update())
+                     k.error_code.is_(None), needs_update).with_for_update())
             for row in rows:
                 if self._matches(row, files) and remote_revision(files[row.file_id]) == row.remote_revision:
                     row.card = {**row.card, **_search_fields(row.card["title"], row.content, row.sections)}
+                    if v3:
+                        from app.services.rag.local_vectors import build_sections, subject_terms
+
+                        row.card = {**row.card, "vector_version": 1,
+                                    "subject_terms": subject_terms(row.filename, row.card),
+                                    "vectors": build_sections(row.filename, row.sections)}
 
     def revision(self, files):
         entries = self.entries(files)
@@ -791,6 +828,11 @@ class KnowledgeCatalog:
         source = entry.source
         if source["knowledge_id"] not in self.settings.openwebui_knowledge_ids:
             raise ValueError("KnowledgeScopeMismatch")
+        if self.settings.talk_dialogue_engine == "local_v3":
+            from app.services.rag.local_vectors import build_sections, subject_terms
+
+            entry.card.update(vector_version=1, vectors=build_sections(source["filename"], entry.sections),
+                              subject_terms=subject_terms(source["filename"], entry.card))
         candidate = approved.candidate
         candidate_meta = {key: copy.deepcopy(getattr(candidate, key)) for key in
                           ("solution_id", "title", "version", "chunk_id", "steps", "score", "source")}

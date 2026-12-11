@@ -71,6 +71,19 @@ def split_agent_feedback(message, *, awaiting=False):
     return None, None
 
 
+def failed_followup(message, *, awaiting):
+    """An error description after a negative rating is part of the same attempt."""
+    rating, detail = split_agent_feedback(message, awaiting=awaiting)
+    if rating != "AGENT_NEGATIVE" or not awaiting:
+        return False
+    if not detail:
+        return True
+    boundary = _NEXT_QUESTION.search(message)
+    return bool(boundary and not re.search(
+        r"\b(?:теперь|другой вопрос|новый вопрос|еще вопрос|другая проблема|новая тема)\b",
+        normalized_query(message[boundary.start():])))
+
+
 def question_key(message):
     normalized = normalized_query(_redact(message))
     if not normalized or len(normalized) > 2000:
@@ -120,6 +133,45 @@ def learned_feedback(session, account_id, message, *, previous=None):
         score = results.setdefault(identity, {"helpful": 0, "unhelpful": 0})
         score["helpful" if helped else "unhelpful"] += 1
     return results
+
+
+def solution_features(text, account_id):
+    """Keep only account-scoped concept hashes, never a replayable prompt or answer."""
+    from app.services.rag.local_vectors import features
+
+    clean = _redact(text)
+    if "[REDACTED]" in clean:
+        return []
+    clean = re.sub(r"\S*(?:@|://|\\)\S*|\b\d{5,}\b", " ", clean)
+    terms = {term if term.isascii() else term[:4] for term in features(clean)}
+    return [hashlib.sha256(f"{account_id}/{term}".encode()).hexdigest()[:24]
+            for term in sorted(terms)[:32]]
+
+
+def related_successes(session, account_id, message, days):
+    """Bounded cosine similarity over confirmed solutions. A vote can only reorder live candidates."""
+    terms = set(solution_features(message, account_id))
+    if len(terms) < 2:
+        return {}
+    rows = session.execute(
+        select(SolutionAttempt.evidence["topics"], SolutionAttempt.evidence["agent_sources"])
+        .select_from(SolutionAttempt)
+        .join(Feedback, Feedback.attempt_id == SolutionAttempt.id)
+        .join(Delivery, Delivery.message_id == SolutionAttempt.message_id)
+        .where(Delivery.account_id == account_id, Delivery.status == "SENT",
+               SolutionAttempt.status == "SUCCEEDED", Feedback.helped.is_(True),
+               Feedback.created_at >= now() - timedelta(days=days))
+        .order_by(Feedback.created_at.desc(), Feedback.id.desc()).limit(200)
+    )
+    votes = {}
+    for topics, sources in rows:
+        if not topics or not sources or len(sources) != 1:
+            continue
+        common = len(terms.intersection(topics))
+        if common >= 2 and common / (len(terms) * len(topics)) ** 0.5 >= 0.65:
+            if key := source_key(sources[0]):
+                votes[key] = {"helpful": 1, "unhelpful": 0}
+    return votes
 
 
 def reorder_candidates(result, feedback):

@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     talk_confirm_understanding: bool = False
     talk_dialogue_mode: Literal["agent", "legacy"] = "agent"
     talk_prompt_mode: Literal["profile", "local"] = "profile"
+    talk_dialogue_engine: Literal["local_v1", "local_v2", "local_v3"] = "local_v1"
+    talk_ollama_embeddings: bool = False
     talk_guided: bool = False
     talk_agent_max_calls: int = Field(default=12, ge=2, le=24)
     talk_agent_context_chars: int = Field(default=100000, ge=16000, le=240000)
@@ -67,6 +69,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_credentials(self):
+        if self.talk_dialogue_engine in {"local_v2", "local_v3"} and (
+            self.talk_prompt_mode != "local" or self.talk_guided or self.talk_dialogue_mode != "agent"
+        ):
+            raise ValueError("Local V2/V3 requires agent mode, local prompt and TALK_GUIDED=false")
         if self.openwebui_sync_profile and (
             self.llm_backend != "openwebui" or self.knowledge_backend != "openwebui"
             or self.talk_dialogue_mode != "agent" or not self.openwebui_profile_id.strip()

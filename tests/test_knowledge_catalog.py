@@ -43,6 +43,28 @@ def catalogue(tmp_path):
     engine.dispose()
 
 
+def test_v3_upgrade_search_revocation_and_rollback(catalogue):
+    catalog, knowledge, state, original, _ = catalogue
+    knowledge.set_catalog(catalog)
+    knowledge.settings.talk_prompt_mode = "local"
+    knowledge.settings.talk_dialogue_engine = "local_v2"
+    assert catalog.sync(knowledge)["read_count"] == 1
+    query = "Первый вход в рабочую программу"
+    assert knowledge.quick_candidates(query)["search_method"] == "local_cards"
+    knowledge.settings.talk_dialogue_engine = "local_v3"
+    assert catalog.sync(knowledge)["read_count"] == 0
+    for _ in range(2):
+        found = knowledge.quick_candidates(query)
+        assert found["search_method"] == "local_hybrid"
+        assert found["candidates"][0]["description"]["section_id"]
+        assert found["candidates"][0]["sha256"] == original.document["source"]["sha256"]
+    knowledge.settings.talk_dialogue_engine = "local_v2"
+    assert knowledge.quick_candidates(query)["search_method"] == "local_cards"
+    knowledge.settings.talk_dialogue_engine = "local_v3"
+    state["files"] = []
+    assert knowledge.quick_candidates(query)["candidates"] == []
+
+
 def test_verified_parse_snapshot_roundtrip_preserves_original_source_candidate_and_photos(catalogue):
     catalog, _, state, approved, _ = catalogue
     before = copy.deepcopy(approved)

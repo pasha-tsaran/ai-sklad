@@ -174,6 +174,10 @@ class OpenWebUILLM:
 
         return review_agent_reply(self, payload)
 
+    def plan_turn(self, data):
+        from app.services.chat.local_v2 import plan_turn
+        return plan_turn(self, data)
+
     def classify_task_relation(self, message, memory, recent):
         from app.services.llm.support_agent import classify_task_relation
 

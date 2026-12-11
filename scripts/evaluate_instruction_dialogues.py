@@ -276,8 +276,8 @@ class ObservedKnowledge(TalkKnowledge):
 class EvaluationSession(ControllerRunner):
     mode = "real_qwen_controller_recorded_transport"
 
-    def __init__(self, settings, *, source_transport=None):
-        super().__init__(settings)
+    def __init__(self, settings, *, source_transport=None, in_memory=False):
+        super().__init__(settings, in_memory=in_memory)
         self.model = CountingModel(self.settings)
         self.user_model = SimulatedEmployee(self.settings)
         self.catalog = KnowledgeCatalog(self.settings, self.factory)
@@ -308,15 +308,20 @@ class EvaluationSession(ControllerRunner):
                 )
         return {key: report[key] for key in ("source_count", "indexed_count", "complete")}
 
-    def start_case(self):
+    def start_case(self, *, account_id=None, employee_id="evaluation-employee"):
         uid = "evaluation-bot-" + uuid4().hex
         with self.factory() as session, session.begin():
-            account = TalkAccount(server_url=self.settings.nextcloud_base_url.rstrip("/"), username=uid,
-                                  activated_at=now() - timedelta(minutes=1))
-            session.add(account)
-            session.flush()
+            if account_id is None:
+                account = TalkAccount(server_url=self.settings.nextcloud_base_url.rstrip("/"), username=uid,
+                                      activated_at=now() - timedelta(minutes=1))
+                session.add(account)
+                session.flush()
+            else:
+                account = session.get(TalkAccount, account_id)
+                uid = account.username
+            self.employee_id = employee_id
             room = TalkRoom(account_id=account.id, room_token="evaluation-" + uuid4().hex,
-                            employee_id="evaluation-employee")
+                            employee_id=employee_id)
             session.add(room)
             session.flush()
             self.account_id, self.room_id = account.id, room.id
@@ -329,7 +334,7 @@ class EvaluationSession(ControllerRunner):
         self.sequence += 1
         with self.factory() as session, session.begin():
             session.add(TalkInbox(room_id=self.room_id, remote_message_id=str(self.sequence),
-                                  remote_sequence=self.sequence, sender_id="evaluation-employee", content=message,
+                                  remote_sequence=self.sequence, sender_id=self.employee_id, content=message,
                                   occurred_at=now()))
         check(process_one(self.factory, self.settings, self.model, account_id=self.account_id,
                           knowledge=self.knowledge), "NoControllerTurn")

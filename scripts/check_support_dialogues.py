@@ -152,9 +152,10 @@ def room_message_ids(factory, room_id):
 class ControllerRunner:
     mode = "real_qwen_controller"
 
-    def __init__(self, settings):
-        self.directory = tempfile.TemporaryDirectory(prefix="support-dialogue-evaluation-")
-        self.engine = create_engine("sqlite:///" + str(Path(self.directory.name) / "dialogues.db"))
+    def __init__(self, settings, *, in_memory=False):
+        self.directory = None if in_memory else tempfile.TemporaryDirectory(prefix="support-dialogue-evaluation-")
+        self.engine = create_engine("sqlite://" if in_memory else
+                                    "sqlite:///" + str(Path(self.directory.name) / "dialogues.db"))
         Base.metadata.create_all(self.engine)
         self.factory = session_factory(self.engine)
         self.settings = settings.model_copy(update={"nextcloud_backend": "mock", "talk_confirm_understanding": True})
@@ -200,7 +201,8 @@ class ControllerRunner:
 
     def close(self):
         self.engine.dispose()
-        self.directory.cleanup()
+        if self.directory:
+            self.directory.cleanup()
 
 
 class TalkRunner:

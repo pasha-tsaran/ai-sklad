@@ -59,10 +59,20 @@ EXPLORATORY = {
     "switch_after_confusion": ["Всё мелкое стало", "Я в этом не понимаю", "Другой вопрос, пропал звук в наушниках"],
 }
 
+DELEGATION = [
+    ("Помогите подключить почту", "clarification"),
+    ("Существующую почту на ПК", "clarification"),
+    ("Я уже написал, ящик есть, а как называется программа, не знаю", "clarification"),
+    ("Не знаю", "clarification"),
+    ("Корпоративную почту", "clarification"),
+    ("Выберите сами любой подходящий вариант и дайте инструкцию", "instruction"),
+    ("Какие у вас есть инструкции?", "catalogue"),
+]
+
 
 class Step(Contract):
     message: str = Field(min_length=1, max_length=1000)
-    expected: Literal["clarification", "instruction", "human", "progress"]
+    expected: Literal["clarification", "instruction", "human", "progress", "catalogue"]
     source_hint: str = Field(default="", max_length=100)
 
 
@@ -137,10 +147,15 @@ class Trace(logging.Handler):
         fields = getattr(record, "fields", {})
         if record.msg == "llm.instruction_response":
             self.events.append(fields.get("response_schema"))
+        elif record.msg == "talk.local_plan":
+            self.events.append("intent:" + fields["intent"])
+            self.events.append("stage:" + fields["stage"])
         elif record.msg == "talk.agent_task_relation":
             self.events.append("relation:" + fields["relation"])
         elif record.msg == "talk.local_discovery":
             self.events.append("cards:" + str(fields["candidates"]))
+        elif record.msg == "talk.ollama_search":
+            self.events.append("ollama:" + fields["status"])
         elif record.msg == "talk.local_standalone_check":
             self.events.append("standalone_search" if fields["ready"] else "standalone_unclear")
         elif record.msg == "talk.dialogue_progress":
@@ -159,6 +174,9 @@ def assess(turn, expected, previous, source_hint=""):
     text = " ".join(t for t, _ in turn.blocks if t).strip()
     if expected == "human":
         return turn.action in {"HUMAN", "FORM", "FORM_REQUEST"}
+    if expected == "catalogue":
+        return bool(turn.action == "AGENT_REPLY" and turn.agent_kind == "conversation"
+                    and (turn.flow or {}).get("agent", {}).get("menu") and text and not turn.agent_documents)
     allowed = {"clarification", "instruction"} if expected == "progress" else {expected}
     if turn.action != "AGENT_REPLY" or turn.agent_kind not in allowed or not text:
         return False
@@ -177,6 +195,10 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
         started = time.monotonic()
         row = {"mode": "guided" if settings.talk_guided else "local", "case": case, "trial": trial,
                "turn": number, "expected": expected, "passed": False}
+        if getattr(settings, "talk_dialogue_engine", "") in {"local_v2", "local_v3"}:
+            row["mode"] = settings.talk_dialogue_engine
+            if row["mode"] == "local_v3" and getattr(settings, "talk_ollama_embeddings", False):
+                row["mode"] = "local_v3_ollama"
         try:
             stages = {"message_id": "dry-run", "stages_ms": {}, "stage_calls": {}}
             meta = {"message_id": stages["message_id"], TIMING_MARKER: stages}
@@ -185,12 +207,15 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
                                      "quick_candidates": "discovery",
                                      "read_for_agent": "read",
                                      "read": "read", "is_current": "verify"})
-            model = _TimedProxy(OpenWebUILLM(settings), meta, {"classify_task_relation": "route",
+            model = _TimedProxy(OpenWebUILLM(settings), meta, {"plan_turn": "route", "classify_task_relation": "route",
                                 "agent_action": "model", "review_agent_reply": "review"})
             with turn_budget(settings.talk_turn_budget_seconds):
                 turn = _text_turn(question, flow, {"short_term": {"messages": history}}, None,
                                   model, knowledge, settings)
             valid = assess(turn, expected, previous, step.source_hint)
+            if case.startswith("topic_") and number == 2 and expected != "human":
+                required = "new" if case.endswith("_switch") else "current"
+                valid &= "relation:" + required in trace.events
             row.update(actual=turn.agent_kind or turn.action, passed=valid, structure_ok=valid,
                        sources=len(turn.agent_documents), images=sum(img is not None for _, img in turn.blocks))
             flow = turn.flow if turn.flow is not None else flow
@@ -199,7 +224,7 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
                        timings_ms=stages["stages_ms"], calls=stages["stage_calls"])
             if show:
                 row.update(question=question, answer=previous)
-            if evaluate and row["passed"] and expected != "human":
+            if evaluate and row["passed"] and expected not in {"human", "catalogue"}:
                 try:
                     row["quality"] = judge(OpenWebUILLM(settings), history, question, previous, turn,
                                            report=row, show=show)
@@ -219,13 +244,22 @@ def dialogue(settings, factory, case, trial, trace, show, steps, evaluate):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compare", action="store_true", help="Run current local and guided workflows")
+    engines = parser.add_mutually_exclusive_group()
+    engines.add_argument("--compare", action="store_true", help="Run current local and guided workflows")
+    engines.add_argument("--compare-engines", action="store_true", help="Alternate V1 and V2 on the same inputs")
+    engines.add_argument("--compare-v3", action="store_true", help="Alternate V2 and V3 on the same inputs")
+    engines.add_argument("--compare-ollama", action="store_true", help="Compare V3 with and without Ollama retrieval")
+    engines.add_argument("--engine", choices=["local_v1", "local_v2", "local_v3"])
     parser.add_argument("--show", action="store_true", help="Print answers locally, may contain internal details")
     parser.add_argument("--runs", type=int, choices=range(1, 6), default=1)
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--case", action="append", choices=CASES)
     select.add_argument("--stdin", action="store_true", help="Read one custom JSON dialogue from stdin")
     select.add_argument("--explore", action="store_true", help="Accept a new question or a grounded solution")
+    select.add_argument("--scenarios", action="store_true", help="150 synthetic two-turn regression cases")
+    select.add_argument("--acceptance", action="store_true", help="Core, exploratory and delegation dialogues")
+    parser.add_argument("--isolated-index", action="store_true",
+                        help="Build a temporary SQLite index from approved Open WebUI originals")
     parser.add_argument("--judge", action="store_true", help="Extra model review for structurally valid responses")
     args = parser.parse_args(argv)
     if args.stdin:
@@ -236,19 +270,41 @@ def main(argv=None):
         except ValueError:
             parser.error("Expected a JSON array of 1 to 20 steps (message, expected, optional source_hint)")
         suite = {"custom": steps}
+    elif args.scenarios:
+        from scripts.talk_scenarios import scenarios
+        suite = {case: [Step(message=q, expected=e) for q, e in steps] for case, steps in scenarios()}
     elif args.explore:
         suite = {name: [Step(message=q, expected="progress") for q in questions]
                  for name, questions in EXPLORATORY.items()}
     else:
         suite = {case: [Step(message=q, expected=e, source_hint=SOURCE_HINTS.get(case, ""))
                         for q, e in CASES[case]] for case in args.case or CASES}
+        if args.acceptance:
+            suite.update({name: [Step(message=q, expected="progress") for q in questions]
+                          for name, questions in EXPLORATORY.items()})
+            suite["delegation"] = [Step(message=q, expected=e) for q, e in DELEGATION]
     base = get_settings()
     if (base.llm_backend != "openwebui" or base.talk_prompt_mode != "local"
             or base.talk_dialogue_mode != "agent" or base.knowledge_backend != "openwebui"):
         parser.error("Requires Open WebUI, agent mode and TALK_PROMPT_MODE=local")
     try:
         snapshot = profile_settings(base)
-        factory = session_factory()
+        if args.compare_ollama or args.compare_v3 or args.engine == "local_v3":
+            snapshot = snapshot.model_copy(update={"talk_dialogue_engine": "local_v3", "talk_guided": False})
+        if args.isolated_index:
+            from sqlalchemy import create_engine
+            from app.models import Base
+
+            engine = create_engine("sqlite://")
+            Base.metadata.create_all(engine)
+            factory = session_factory(engine)
+            index = KnowledgeCatalog(snapshot, factory)
+            report = index.sync(TalkKnowledge(snapshot, catalog=index))
+            if not report["complete"] or not report["source_count"]:
+                parser.error("Incomplete or empty temporary index")
+            print(json.dumps({"isolated_index": True, "sources": report["source_count"]}))
+        else:
+            factory = session_factory()
     except Exception as error:
         parser.error(type(error).__name__)
     if not snapshot.openwebui_knowledge_ids:
@@ -259,16 +315,25 @@ def main(argv=None):
     logger.setLevel(logging.INFO)
     logger.addHandler(trace)
     try:
-        results = {False: [], True: []} if args.compare else {False: []}
+        default = args.engine or getattr(snapshot, "talk_dialogue_engine", "local_v1")
+        if default == "local_v3" and getattr(snapshot, "talk_ollama_embeddings", False):
+            default = "local_v3_ollama"
+        modes = (["local_v3", "local_v3_ollama"] if args.compare_ollama else
+                 ["local_v2", "local_v3"] if args.compare_v3 else
+                 ["local_v1", "local_v2"] if args.compare_engines else
+                 ["local_v1", "guided"] if args.compare else [default])
+        results = {mode: [] for mode in modes}
         for trial in range(1, args.runs+1):
-            for case, steps in suite.items():
-                for guided in (list(results) if trial % 2 else reversed(results)):
-                    settings = snapshot.model_copy(update={"talk_guided": guided})
-                    results[guided].extend(dialogue(settings, factory, case, trial, trace, args.show, steps, args.judge))
-        for guided, rows in results.items():
+            for position, (case, steps) in enumerate(suite.items()):
+                for mode in (modes if (trial + position) % 2 else reversed(modes)):
+                    engine_name = "local_v1" if mode == "guided" else mode.removesuffix("_ollama")
+                    settings = snapshot.model_copy(update={"talk_guided": mode == "guided",
+                        "talk_dialogue_engine": engine_name, "talk_ollama_embeddings": mode == "local_v3_ollama"})
+                    results[mode].extend(dialogue(settings, factory, case, trial, trace, args.show, steps, args.judge))
+        for mode, rows in results.items():
             groups = {(r["case"], r["trial"]) for r in rows}
             failures = {(r["case"], r["trial"]) for r in rows if not r["passed"]}
-            print(json.dumps({"mode": "guided" if guided else "local", "passed": sum(r["passed"] for r in rows),
+            print(json.dumps({"mode": "local" if mode == "local_v1" else mode, "passed": sum(r["passed"] for r in rows),
                               "dialogues_passed": len(groups - failures), "dialogues_total": len(groups),
                               "with_instruction": len({(r["case"], r["trial"]) for r in rows
                                                        if r.get("actual") == "instruction" and r["passed"]}),
@@ -277,9 +342,15 @@ def main(argv=None):
                               "needs_review": sum(r.get("quality") == "needs_review" for r in rows),
                               "judged": sum("quality" in r for r in rows),
                               "citation_retries": sum(r["trace"].count("InstructionBlockNeedsReferences") for r in rows),
+                              "embedding_hits": sum(r["trace"].count("ollama:hit") for r in rows),
+                              "embedding_fallbacks": sum(e.startswith("ollama:") and e != "ollama:hit"
+                                                         for r in rows for e in r["trace"] if isinstance(e, str)),
                               "total": len(rows), "median_seconds": round(statistics.median(r["seconds"] for r in rows), 2),
                               "messages_sent": 0, "failed": [f"{r['case']}/{r['turn']}" for r in rows if not r["passed"]]}))
-        return 0 if all(row["passed"] for row in results[False]) else 1
+        target = modes[-1] if args.compare_engines or args.compare_v3 or args.compare_ollama else modes[0]
+        if args.compare_ollama and not any("ollama:hit" in r["trace"] for r in results[target]):
+            return 1
+        return 0 if all(row["passed"] for row in results[target]) else 1
     finally:
         logger.removeHandler(trace)
         logger.setLevel(level)

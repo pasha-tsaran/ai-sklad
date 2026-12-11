@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -443,6 +444,7 @@ class TalkKnowledge:
         self.related_reader = related_reader
         self.base = settings.openwebui_base_url.rstrip("/")
         self.catalog = catalog
+        self._delivery_scope = {}
 
     def set_catalog(self, catalog):
         self.catalog = catalog
@@ -597,6 +599,16 @@ class TalkKnowledge:
             report_failure(failure)
             raise failure from None
 
+    def catalogue_titles(self):
+        """Resolve current membership on every request, including removals."""
+        from app.services.rag.audience import purpose, restricted_card
+
+        with self._client() as client:
+            files = self._files(client)
+            entries = self.catalog.discovery_entries(files) if self.catalog else {}
+            return [item["filename"] for key, item in files.items()
+                    if not restricted_card(item["filename"], purpose(entries.get(key)))]
+
     def workplace_hints(self, query):
         """Only current, approved titles. No document bodies, cached permissions or employee history."""
         from time import monotonic
@@ -635,7 +647,7 @@ class TalkKnowledge:
         return self._agent_candidates(query, initial=True)
 
     def quick_candidates(self, query):
-        """Bounded local discovery only. The agent can still request a full hybrid search."""
+        """Bounded discovery with an optional internal embedding lookup in V3."""
         return self._agent_candidates(query, initial=True, quick=True)
 
     def search_candidates(self, query):
@@ -657,7 +669,31 @@ class TalkKnowledge:
                     card={"title": item["filename"]}, content=item["filename"],
                 ) for key, item in files.items()}
                 lexical = bm25_rank(query, searchable)
-                if quick:
+                v3 = getattr(self.settings, "talk_dialogue_engine", "") == "local_v3"
+                if getattr(self.settings, "talk_dialogue_engine", "") in {"local_v2", "local_v3"}:
+                    from app.services.rag.audience import employee_candidates
+
+                    files, lexical, specialist = employee_candidates(query, files, entries, lexical)
+                    if v3:
+                        from app.services.rag.local_vectors import service_request
+
+                        specialist = specialist or service_request(query, entries, files)
+                    entries = {key: entry for key, entry in entries.items() if key in files}
+                    if specialist or not files:
+                        return {"candidates": [], "specialist": specialist, "search_method": "local_cards",
+                                "search_degraded": False}
+                matches, dense = {}, []
+                if v3:
+                    from app.services.rag.local_vectors import combine_ollama, eligible_hints, merge_rankings, rank_sections
+
+                    vector_ids, matches = rank_sections(query, entries)
+                    lexical = merge_rankings(query, entries, lexical, vector_ids)
+                    if getattr(self.settings, "talk_ollama_embeddings", False):
+                        dense = self._ollama_candidates(client, query, files)
+                        if len(lexical) >= 4:
+                            dense = eligible_hints(query, dense, entries)
+                        lexical = combine_ollama(lexical, dense, files)
+                if quick or v3:
                     # Give the model enough original context to distinguish procedures.
                     # Do not expose the term index, registry or the rest of the collection.
                     from app.services.chat.memory import _redact
@@ -673,6 +709,9 @@ class TalkKnowledge:
                             condition = max((part["text"] for part in conditions if part["text"] != excerpt),
                                             key=lambda t: len(terms & _terms(t)), default="")
                             description["excerpt"] = _redact(excerpt)[:220]
+                            if key in matches:
+                                description["section_id"] = matches[key]["section"]
+                                description["section_excerpt"] = _redact(matches[key]["excerpt"])
                             purpose = entry.card.get("purpose", [])
                             if len(purpose) > 1 and purpose[0]["text"].strip("# :").casefold() in {
                                     "назначение", "область применения"} and purpose[1]["text"] != excerpt:
@@ -682,8 +721,10 @@ class TalkKnowledge:
                         candidates.append({"file_id": key, "title": _redact(files[key]["filename"])[:140],
                                            "knowledge_id": files[key]["knowledge_id"], "description": description,
                                            "sha256": entry.source["sha256"] if entry else None})
-                    return {"candidates": candidates, "search_method": "local_cards",
-                            "search_degraded": entries.keys() != files.keys()}
+                    missing = v3 and any(e.card.get("vector_version") != 1 for e in entries.values())
+                    method = "local_ollama" if dense else "local_hybrid" if v3 and matches else "local_cards"
+                    return {"candidates": candidates, "search_method": method,
+                            "search_degraded": entries.keys() != files.keys() or missing}
                 titles = {key: row["filename"] for key, row in files.items()}
                 compact = len(json.dumps(titles, ensure_ascii=False)) <= MAX_SELECTION_CATALOGUE_CHARS
                 # The initial turn can see every approved title and rank the
@@ -2107,12 +2148,45 @@ class TalkKnowledge:
                       budget_limited=limited)
         return originals, limited, discovery_error
 
-    def _instruction_vector_ids(self, client, problem, files):
+    def _ollama_candidates(self, client, query, files):
+        """Optional hint only. Fail back to local search without exposing provider text."""
+        from app.services.chat.memory import _redact
+        from app.services.chat.turn_budget import remaining_seconds
+
+        started = time.monotonic()
+        status, hits = "unavailable", []
+        try:
+            remaining = remaining_seconds()
+            if remaining is not None and remaining < 6:
+                status = "budget"
+                return []
+            if (_redact(query) != query or "[REDACTED]" in query or
+                    re.search(r"@|://|\\|\b\d{6,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b", query)):
+                status = "private"
+                return []
+            response = client.get(self.base + "/api/v1/retrieval/embedding", timeout=1.5)
+            response.raise_for_status()
+            config = response.json()
+            if (not isinstance(config, dict) or config.get("status") is not True
+                    or config.get("RAG_EMBEDDING_ENGINE") != "ollama"
+                    or config.get("RAG_EMBEDDING_MODEL") not in {"nomic-embed-text", "nomic-embed-text:latest"}):
+                status = "provider_mismatch"
+                return []
+            hits = self._instruction_vector_ids(client, query, files, timeout=3)
+            status = "hit" if hits else "empty"
+            return hits
+        except (httpx.HTTPError, KnowledgeUnavailable, TypeError, ValueError, AttributeError):
+            return []
+        finally:
+            event("talk.ollama_search", status=status, hits=len(hits),
+                  elapsed_ms=round((time.monotonic() - started) * 1000, 2))
+
+    def _instruction_vector_ids(self, client, problem, files, *, timeout=8):
         with knowledge_stage("retrieval"):
             response = client.post(self.base + "/api/v1/retrieval/query/collection", json={
                 "collection_names": list(self.settings.openwebui_knowledge_ids), "query": problem, "k": 8,
                 "hybrid": False,
-            }, timeout=min(8, self.settings.llm_timeout_seconds))
+            }, timeout=min(timeout, self.settings.llm_timeout_seconds))
             response.raise_for_status()
             body = response.json()
         documents, metadata = body.get("documents"), body.get("metadatas")
@@ -2405,8 +2479,23 @@ class TalkKnowledge:
                 files = self._files(client)
                 original = self._verified_bytes(client, file_id, files)
                 item = files[file_id]
-                return source == {"file_id": file_id, "filename": item["filename"],
-                                  "knowledge_id": item["knowledge_id"], "sha256": hashlib.sha256(original).hexdigest()}
+                digest = hashlib.sha256(original).hexdigest()
+                filename = item["filename"]
+                if source != {"file_id": file_id, "filename": filename,
+                              "knowledge_id": item["knowledge_id"], "sha256": digest}:
+                    return False
+                if getattr(self.settings, "talk_dialogue_engine", "") not in {"local_v2", "local_v3"}:
+                    return True
+                # Membership and bytes are always rechecked. Only cache the scope
+                # decision for this exact filename and immutable revision.
+                key = filename, digest
+                if key not in self._delivery_scope:
+                    from app.services.rag.audience import employee_revision
+
+                    if len(self._delivery_scope) >= 256:
+                        self._delivery_scope.clear()
+                    self._delivery_scope[key] = employee_revision(filename, original)
+                return self._delivery_scope[key]
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return False
 

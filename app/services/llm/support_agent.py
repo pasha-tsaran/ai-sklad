@@ -313,6 +313,10 @@ class DocumentDecision(Contract):
     steps: list[SourceStep] = Field(max_length=8)
 
 
+class LongDocumentDecision(DocumentDecision):
+    steps: list[SourceStep] = Field(max_length=24)
+
+
 def _blocked_first_step(message, first_step):
     """Catch a directly reported failed operation repeated as an unconditional first step."""
     import re
@@ -331,7 +335,8 @@ def _local_decision(llm, payload):
     import json
 
     results = payload.get("tool_results", [])
-    if not any((r.get("result") or {}).get("search_method") == "local_cards" for r in results):
+    local_methods = {"local_cards", "local_hybrid", "local_ollama"}
+    if not any((r.get("result") or {}).get("search_method") in local_methods for r in results):
         return None
     state = payload["context"]
     history = state.get("short_term", {}).get("messages", [])
@@ -373,7 +378,7 @@ conversation — общение без действий. search_knowledge — в
 Если задача и объект уже названы, выбери read_instruction, document — номер подходящего
 оригинала, text пустой. Не выдумывай требований. Для остальных действий document равен 0.
 request_support — только при явной просьбе, в text её точная цитата."""
-        if latest["result"].get("search_method") != "local_cards" or data.get("previous_error"):
+        if latest["result"].get("search_method") not in local_methods or data.get("previous_error"):
             policy += "\nПоиск уже выполнялся. Если совпадения плохие, уточни задачу вместо повторного поиска."
         if state.get("plain_language") and not state.get("pause_questions"):
             policy += """\nЧеловек затрудняется ответить. Не повторяй предложенные варианты даже другими словами.
@@ -407,7 +412,7 @@ request_support — только при явной просьбе, в text её 
 один раз. До 6 фото всего. При instruction text пустой. Для остальных действий steps пустой.
 Если выбор зависит от неизвестного условия, уточни только его. Не предлагай сотруднику действия
 только для ИТ. Не выдавай неподтверждённые шаги."""
-        schema = DocumentDecision
+        schema = LongDocumentDecision if "case" in state and len(lines) > 8 else DocumentDecision
     decision = schema.model_validate_json(llm._request(
         [{"role": "system", "content": policy}, {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
         selection_schema=schema.model_json_schema(), max_output_tokens=640, talk_agent=True), strict=True)
@@ -417,6 +422,12 @@ request_support — только при явной просьбе, в text её 
         for step in decision.steps:
             step.images = [n for n in dict.fromkeys(step.images) if n not in seen]
             seen.update(step.images)
+        if "case" in state:
+            from app.services.chat.local_v2 import attach_overview, grouped_action
+
+            if getattr(llm.settings, "talk_dialogue_engine", "") == "local_v3" and not payload.get("reply_repair"):
+                attach_overview(lines, pages[0]["images"], decision.steps)
+            return grouped_action(file_id, lines, pages[0]["images"], decision.steps)
         return _selected_action(file_id, lines, pages[0]["images"], decision.steps)
     if decision.action == "read_instruction":
         if not 1 <= decision.document <= len(rows):
@@ -492,6 +503,28 @@ def agent_action(llm, payload):
         if getattr(llm.settings, "talk_guided", False):
             from app.services.llm.guided import guided_action
             return guided_action(llm, payload)
+        if "case" in payload["context"] and getattr(llm.settings, "talk_dialogue_engine", "") in {"local_v2", "local_v3"}:
+            from app.services.chat.local_v2 import decide, numbered_action, refresh_choices
+
+            latest = next((r for r in reversed(payload["tool_results"]) if r.get("result")), {})
+            if latest.get("tool") == "search_knowledge":
+                refresh_choices(payload["context"], latest["result"]["candidates"])
+            if (latest.get("tool") != "read_instruction" or payload.get("clarify_only")
+                    or payload.get("context", {}).get("only_question")):
+                return decide(llm, payload)
+            if not latest["result"]["complete"]:
+                return AgentAction(action="read_instruction", file_id=latest["file_id"],
+                                   offset=latest["result"]["next_offset"])
+            from app.services.rag.audience import reference
+            if reference(latest["result"]["source"]["filename"]):
+                from app.services.llm.manual import manual_action
+                if latest["result"]["offset"]:
+                    raise ValueError("SpecialistRequired")
+                return manual_action(llm, payload, latest["result"])
+            if not payload.get("reply_repair"):
+                action = numbered_action(llm, payload, latest["result"])
+                if action:
+                    return action
         if payload.get("intake") or payload.get("clarify_only"):
             return _intake(llm, payload)
         if payload.get("reply_repair", {}).pop("select_lines", False):

@@ -240,6 +240,9 @@ class SuccessfulTalkKnowledge:
     def workplace_hints(self):
         return getattr(self.delegate, "workplace_hints", None)
 
+    def catalogue_titles(self):
+        return self.delegate.catalogue_titles()
+
     @property
     def prefetch_candidates(self):
         return getattr(self.delegate, "prefetch_candidates", None)
